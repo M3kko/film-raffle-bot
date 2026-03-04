@@ -64,9 +64,6 @@ class Database:
         self.Engine = create_async_engine(self.engine_url)
 
         async with self.Engine.begin() as conn:
-            # for cockroach
-            await conn.execute(text("SET multiple_active_portals_enabled = true"))
-            await conn.execute(text("SET autocommit_before_ddl = true"))
             await conn.run_sync(Base.metadata.create_all)
 
         self.Session = sessionmaker(
