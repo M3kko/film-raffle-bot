@@ -9,8 +9,6 @@ discord.py==2.3.2
 greenlet==3.0.3
 idna==3.6
 multidict==6.0.5
-psycopg2==2.9.9
-requests==2.31.0
 soupsieve==2.5
 SQLAlchemy==2.0.29
 toml==0.10.2
