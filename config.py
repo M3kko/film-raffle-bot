@@ -57,3 +57,5 @@ CONFIG["DATABASE"] = {
     "db-host": os.getenv('DB_HOST'),
     "db-name": os.getenv('DB_NAME'),
 }
+
+CONFIG["TMDB_API_KEY"] = os.getenv("TMDB_API_KEY", "")

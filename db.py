@@ -1,7 +1,7 @@
 from sqlalchemy import create_engine, Column, Text, ForeignKey, select, insert, update, delete, or_, Boolean
 from sqlalchemy.sql import text
 from sqlalchemy.orm import relationship, backref, sessionmaker
-from sqlalchemy.ext.declarative import declarative_base
+from sqlalchemy.orm import declarative_base
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 
 import logging

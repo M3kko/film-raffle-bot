@@ -4,56 +4,64 @@ import re
 from re import fullmatch
 from dataclasses import dataclass
 
-import requests
-from bs4 import BeautifulSoup
 import aiohttp
 
 from urllib.parse import urljoin, quote_plus
 
-logger = logging.getLogger('raffle_bot.db')
+logger = logging.getLogger('raffle_bot.lb_bot')
 
 LB_BASE_URL = 'https://letterboxd.com'
-LB_SEARCH_ENDPOINT = 'https://letterboxd.com/s/search/films/'
 
-def prettyprint_movie(movie_title):
-    """
-    Converts movie title year to movie title (year)
-    """
-    split = movie_title.rsplit(' ', 1)
-    if len(split) < 2:
-        return movie_title
-    year = split[1]
-    if re.fullmatch(r'\d{4}', year):
-        return f'{split[0]} ({year})'
-    return movie_title
+TMDB_SEARCH_URL = 'https://api.themoviedb.org/3/search/movie'
 
 
-async def get_movie_title(query):
-    year = __check_year(query)
+def prettyprint_movie(title, year):
     if year:
-        # XXX: if year is in brackets, the LB search returns wrong results
-        # so if anyone uses brackets, we just simply append the year onto the original
-        # query without any brackets
-        split_q = query.split()[:-1]
-        split_q.append(year)
-        query = ' '.join(split_q)
-    # XXX: lb bot doesn't handle this case either, but once it does, we'll need to do it as well
-    # query = query.replace('/', ' ')
-    query = query.replace('.', ' ')
-    async with aiohttp.ClientSession(loop=asyncio.get_event_loop()) as session:
-        async with session.get(urljoin(LB_SEARCH_ENDPOINT, quote_plus(query))) as resp:
+        return f'{title} ({year})'
+    return title
+
+
+async def get_movie_title(query, tmdb_api_key=None):
+    """
+    Search for a film title. Uses TMDB API if a key is configured,
+    otherwise returns the query as-is (normalised).
+    Returns (title_string, letterboxd_url_or_empty).
+    """
+    year = __check_year(query)
+    search_query = query
+    if year:
+        # Strip the year from the query for the title search
+        search_query = ' '.join(query.split()[:-1])
+
+    if not tmdb_api_key:
+        # No API key — just clean up and return the query as the title
+        title = query.replace('.', ' ').strip()
+        logger.info(f"No TMDB key, returning raw query as title: '{title}'")
+        return title, ''
+
+    params = {
+        'api_key': tmdb_api_key,
+        'query': search_query.replace('.', ' ').strip(),
+    }
+    if year:
+        params['year'] = year
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(TMDB_SEARCH_URL, params=params) as resp:
             if resp.status >= 400:
+                logger.error(f"TMDB returned {resp.status} for query '{query}'")
                 return '', ''
-            soup = BeautifulSoup(await resp.text(), features="html.parser")
-            anchor = soup.select_one('ul.results > li')
-            if anchor == None:
+            data = await resp.json()
+            results = data.get('results', [])
+            if not results:
+                logger.info(f"TMDB: no results for '{query}'")
                 return '', ''
-            film = anchor.select_one('span.film-title-wrapper > a')
-            title = film.text
-            url = film.attrs.get('href', '')
-            logger.info(f"got title '{title}' and '{url}' for query '{query}'")
-            return prettyprint_movie(title), url
-    return '', ''
+            film = results[0]
+            title = film.get('title', '')
+            release_date = film.get('release_date', '')
+            film_year = release_date[:4] if release_date else ''
+            logger.info(f"TMDB: found '{title}' ({film_year}) for query '{query}'")
+            return prettyprint_movie(title, film_year), ''
 
 
 @dataclass
@@ -73,6 +81,7 @@ async def get_user_review(session, user, film_id):
             return None
         return FilmReview(user, url, None)
     return None
+
 
 async def try_get_user_review(session, user, film_name):
     print(f'getting {film_name}')
@@ -114,9 +123,7 @@ def __check_year(keywords):
 
 
 if __name__ == '__main__':
-    # t = get_movie_title('little forest summer/autumn')
-    t = get_movie_title('young mr. Lincoln')
-    #t = get_user_review('vnki', '/film/my-own-private-idaho')
-    loop = asyncio.get_event_loop()
-    r = loop.run_until_complete(t)
-    print(r)
+    async def _test():
+        title, url = await get_movie_title('young mr. Lincoln')
+        print(title, url)
+    asyncio.run(_test())

@@ -1,0 +1,157 @@
+# Film Raffle Bot — Setup Guide
+
+## Prerequisites
+
+- Python 3.10+
+- A PostgreSQL or CockroachDB database
+- A Discord account with access to the [Discord Developer Portal](https://discord.com/developers/applications)
+
+---
+
+## 1. Create a New Discord Bot
+
+1. Go to [discord.com/developers/applications](https://discord.com/developers/applications) and click **New Application**. Name it whatever you want (e.g. "Film Raffle Bot").
+2. Go to the **Bot** section in the left sidebar.
+3. Click **Add Bot**, confirm.
+4. Under **Token**, click **Reset Token** and copy it — you'll need this later. Keep it secret.
+5. Under **Privileged Gateway Intents**, enable **all three**:
+   - Presence Intent
+   - Server Members Intent
+   - Message Content Intent
+
+---
+
+## 2. Invite the Bot to Your Server
+
+1. Go to **OAuth2 → URL Generator** in the left sidebar.
+2. Under **Scopes**, check `bot`.
+3. Under **Bot Permissions**, check:
+   - Send Messages
+   - Read Message History
+   - Add Reactions
+   - Manage Roles
+   - Pin Messages
+   - Embed Links
+4. Copy the generated URL at the bottom and open it in your browser to invite the bot to your server.
+
+---
+
+## 3. Get the IDs You Need
+
+In Discord, enable Developer Mode: **User Settings → Advanced → Developer Mode**.
+
+Then right-click to copy IDs for:
+
+| What | How to get it |
+|---|---|
+| **Film raffle channel ID** | Right-click the raffle channel → Copy Channel ID |
+| **Film raffle role ID** | Server Settings → Roles → right-click the role → Copy Role ID |
+| **Privileged role IDs** | Same as above, for each mod/admin role that should run bot commands |
+| **Debug channel ID** | Right-click the channel used for mod commands → Copy Channel ID (optional) |
+
+---
+
+## 4. Configure the Bot
+
+Copy `config.py.sample` to `config.py`:
+
+```bash
+cp config.py.sample config.py
+```
+
+Edit `config.py` and fill in your values:
+
+```python
+CONFIG = {}
+
+CONFIG["GUILD"] = {
+    "film-raffle-role-id": 123456789,         # role ID (integer)
+    "film-raffle-channel-id": 123456789,      # channel ID (integer)
+    "privileged-roles": [123456789, 987654321], # list of mod role IDs
+    "debug-channel-id": 123456789,            # optional mod-only channel
+}
+
+CONFIG["BOT"] = {
+    "bot-token": "YOUR_BOT_TOKEN_HERE",
+}
+
+CONFIG["DATABASE_URL"] = "postgresql+asyncpg://user:password@host/dbname"
+
+# Optional — see Section 5
+CONFIG["TMDB_API_KEY"] = ""
+```
+
+> **Note:** `DATABASE_URL` must use the `postgresql+asyncpg://` prefix, not `postgresql://`.
+
+---
+
+## 5. API Keys (What Works Without Them)
+
+### TMDB API Key (recommended, free)
+
+The `!f` command lets raffle participants submit a film recommendation. Without a TMDB key, it accepts whatever the user types as the title with no validation or normalization.
+
+With a TMDB key, it looks up the film and saves the canonical title and year (e.g. "vertigo 58" → "Vertigo (1958)").
+
+To get one:
+1. Register at [themoviedb.org](https://www.themoviedb.org/signup)
+2. Go to [Settings → API](https://www.themoviedb.org/settings/api) and request an API key (free, instant)
+3. Add it to `config.py`: `CONFIG["TMDB_API_KEY"] = "your-key"`
+
+### Letterboxd API Key (broken — do not bother for now)
+
+The original bot scraped Letterboxd to fetch film titles and user reviews. Letterboxd now blocks all automated requests with Cloudflare bot protection, so this no longer works regardless of credentials.
+
+The affected feature is `!dump-recs-reviews` (fetches each participant's Letterboxd review of their assigned film). Everything else works fine without it.
+
+If Letterboxd ever provides a public API or you obtain an approved key from them, the `get_user_review` function in `lb_bot.py` is already wired up to use it.
+
+---
+
+## 6. Install Dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+---
+
+## 7. Run the Bot
+
+```bash
+python main.py
+```
+
+On SparkHost, set the startup command to `python main.py` (the `Procfile` already has this).
+
+---
+
+## Command Reference
+
+| Command | Who | Where | What it does |
+|---|---|---|---|
+| `!fr-start` | Mods | Raffle channel | Posts the signup message with 🎟️ react to join |
+| `!fr-roll` | Mods | Raffle channel | Randomly pairs participants and DMs everyone their partner |
+| `!fr-reroll` | Mods | Raffle channel | Re-pairs anyone whose partner went MIA |
+| `!fr-pause` | Mods | Raffle channel | Pauses rec submission |
+| `!fr-resume` | Mods | Raffle channel | Resumes rec submission |
+| `!warn-mia` | Mods | Raffle channel | Pings everyone who hasn't submitted yet |
+| `!dump-recs` | Mods | Debug channel | Exports all recommendations as a CSV |
+| `!fr-ban @user` | Mods | Debug channel | Bans a user from future raffles |
+| `!fr-unban @user` | Mods | Debug channel | Unbans a user |
+| `!fr-naughty-list` | Mods | Debug channel | Lists banned users |
+| `!setlb username` | Anyone | Anywhere | Links your Letterboxd username (required to join raffle) |
+| `!setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
+| `!showinfo` | Anyone | Anywhere | Shows your linked Letterboxd username and notes |
+| `!f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
+
+---
+
+## Typical Raffle Flow
+
+1. Mod runs `!fr-start` — bot posts signup message
+2. Members react 🎟️ to sign up (they must have set `!setlb` first)
+3. When signup period ends, mod runs `!fr-roll` — bot pairs everyone and DMs them
+4. Participants use `!f Film Title (Year)` to submit their recommendation
+5. If someone goes MIA after 24 hours, mod runs `!fr-reroll`
+6. Mod runs `!dump-recs` to export the full list at the end

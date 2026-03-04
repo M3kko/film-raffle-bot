@@ -12,6 +12,10 @@ CONFIG["BOT"] = {
 
 CONFIG["DATABASE_URL"] = ""
 
+# Optional: TMDB API key for film title lookup (https://www.themoviedb.org/settings/api)
+# Without this, the !f command will accept whatever the user types as the film title.
+CONFIG["TMDB_API_KEY"] = ""
+
 CONFIG["DATABASE"] = {
     "db-username": "",
     "db-password": "",
