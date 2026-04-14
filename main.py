@@ -2,6 +2,7 @@ import asyncio
 import discord
 import logging
 import random
+import re
 import os
 import csv
 from datetime import datetime, timedelta, timezone
@@ -11,8 +12,8 @@ from discord.ext import commands
 import aiohttp
 
 from config import CONFIG
-from lb_bot import get_movie_title, get_user_review, try_get_user_review
-from db import Database, Raffle
+from lb_bot import get_movie_title
+from db import Database, Raffle, MasterRecommendation
 from decorators import only_in_debug_channel, only_in_raffle_channel, typing_indicator, privileged
 
 from commands.userdata import Userdata
@@ -32,12 +33,33 @@ class MyClient(commands.Bot):
     async def setup_hook(self):
         await self.add_cog(Userdata(db))
         await self.add_cog(Usercontrol(db))
+        await seed_master_from_csv()
 
-    async def clear_raffle_role(self, guild):
+    async def clear_raffle_role(self, guild, channel=None):
+        """Remove raffle role from all members. Runs as a background task."""
         raffle_role = guild.get_role(self.raffle_role_id)
-        tasks = [asyncio.create_task(member.remove_roles(raffle_role)) for member in raffle_role.members]
-        if tasks:
-            await asyncio.wait(tasks)
+        if not raffle_role or not raffle_role.members:
+            return
+        members = list(raffle_role.members)
+        total = len(members)
+        logger.info(f'clear_raffle_role: queued removal of {total} members')
+        if channel:
+            await channel.send(f"Clearing raffle role from {total} members in the background...")
+        removed = 0
+        failed = 0
+        for member in members:
+            try:
+                await member.remove_roles(raffle_role)
+                removed += 1
+            except Exception as e:
+                failed += 1
+                logger.warning(f'clear_raffle_role: failed to remove from {member.id}: {e}')
+            # Pause every 5 removals to avoid rate limits
+            if (removed + failed) % 5 == 0:
+                await asyncio.sleep(1)
+        logger.info(f'clear_raffle_role: done. removed={removed} failed={failed}')
+        if channel:
+            await channel.send(f"Done clearing raffle role. Removed: {removed}, Failed: {failed}")
 
     async def ping_user(self, guild, user1, user2):
         member = guild.get_member(user1.id)
@@ -61,7 +83,7 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
 
             if lb_user1 and lb_user1.lb_username:
                 if lb_user2.lb_username:
-                    message += f'You can use lb-compare to quickly filter films you\u2019ve seen that they haven\u2019t: https://lb-compare.herokuapp.com/{lb_user1.lb_username}/vs/{lb_user2.lb_username}\n'
+                    message += f'You can use letterboxd-diff to quickly filter films you\u2019ve seen that they haven\u2019t: https://letterboxd-diff.streamlit.app/\n'
             else:
                 message += '\n**Be sure to add your letterboxd username using `!setlb` command.**\n'
 
@@ -207,6 +229,30 @@ raffle_role_id = CONFIG["GUILD"]["film-raffle-role-id"]
 bot = MyClient(raffle_channel_id, raffle_role_id, command_prefix='!', intents=intents)
 
 
+async def seed_master_from_csv():
+    """Seed MasterRecommendation table from recc_list.csv if the table is empty."""
+    csv_path = os.path.join(os.path.dirname(__file__), 'recc_list.csv')
+    if not os.path.exists(csv_path):
+        logger.warning('recc_list.csv not found, skipping master seed')
+        return
+    records = []
+    with open(csv_path, newline='', encoding='utf-8') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            title = row['Title'].strip()
+            year = row['Year'].strip() if row.get('Year') else None
+            if year == 'NA':
+                year = None
+            # Parse count from "Times this film has been recommended: <strong>38</strong>"
+            review = row.get('Review', '')
+            count = 0
+            match = re.search(r'<strong>(\d+)</strong>', review)
+            if match:
+                count = int(match.group(1))
+            records.append((title, year, count))
+    await db.seed_master_recs(records)
+
+
 async def silent_pin_message(message: discord.Message):
     try:
         await message.pin()
@@ -252,6 +298,18 @@ async def send_roll_msg(map_list, channel):
         await asyncio.wait(pin_tasks)
 
 
+def slugify_film_title(title):
+    """Convert a film title like 'The Ugly Stepsister (2025)' to a Letterboxd-style slug."""
+    # Strip year in parentheses
+    title = re.sub(r'\s*\(\d{4}\)\s*$', '', title)
+    title = title.lower().strip()
+    # Replace spaces/underscores with hyphens, remove non-alphanumeric (keep hyphens)
+    title = re.sub(r'[\s_]+', '-', title)
+    title = re.sub(r'[^a-z0-9-]', '', title)
+    title = re.sub(r'-+', '-', title).strip('-')
+    return title
+
+
 def get_entry_map(raffle_entries):
     return {entry.sender_id: entry.receiver_id for entry in raffle_entries}
 
@@ -262,34 +320,55 @@ def get_entry_map(raffle_entries):
 @typing_indicator()
 async def raffle_start(ctx):
     """Starts the film raffle. Sends a message with a reaction to join."""
-    await add_guild_if_not_exists(ctx.guild.id)
-    await db.guild_set_raffle_rolled(ctx.guild.id, False)
-    await bot.clear_raffle_role(ctx.guild)
-    await unpin_all_bot_messages(ctx)
+    try:
+        logger.info(f'fr-start: guild={ctx.guild.id} channel={ctx.channel.id}')
+        await add_guild_if_not_exists(ctx.guild.id)
+        logger.info('fr-start: set raffle_rolled=False')
+        await db.guild_set_raffle_rolled(ctx.guild.id, False)
+        raffle_role_check = ctx.guild.get_role(bot.raffle_role_id)
+        logger.info(f'fr-start: raffle_role={raffle_role_check}')
+        if raffle_role_check and raffle_role_check.members:
+            member_count = len(raffle_role_check.members)
+            logger.info(f'fr-start: queuing background role clear for {member_count} members')
+            asyncio.create_task(bot.clear_raffle_role(ctx.guild))
+        logger.info('fr-start: unpinning messages')
+        await unpin_all_bot_messages(ctx)
+        logger.info('fr-start: setup done, sending signup message')
 
-    guild = ctx.guild
-    raffle_role = guild.get_role(bot.raffle_role_id)
-    raffle_channel = bot.get_channel(bot.raffle_channel_id)
+        guild = ctx.guild
+        raffle_role = guild.get_role(bot.raffle_role_id)
+        raffle_channel = ctx.channel
 
-    today = datetime.now(timezone.utc)
-    coming_monday = today + timedelta(days=((7 + (0 - today.weekday())) % 7))
-    coming_monday = coming_monday.replace(hour=13, minute=0, second=0, microsecond=0)
-    coming_monday_timestamp = int(coming_monday.timestamp())
+        today = datetime.now(timezone.utc)
+        days_until_monday = (7 - today.weekday()) % 7  # 0 if today is Monday
+        coming_monday = today + timedelta(days=days_until_monday)
+        coming_monday = coming_monday.replace(hour=13, minute=0, second=0, microsecond=0)
+        # If the computed time is in the past, push to next Monday
+        if coming_monday <= today:
+            coming_monday += timedelta(weeks=1)
+        coming_monday_timestamp = int(coming_monday.timestamp())
 
-    new_message = await raffle_channel.send(
-        f'__**Film Raffle Signups**__\n'
-        f'Want to participate in the next round? Simply react {bot.emoji_for_role} below to join! '
-        f'After you react, please double-check that you have the "{raffle_role.mention}" role. '
-        f'If you don\u2019t, please unreact and react again until you have the role. '
-        f'Please note that you must be able to provide a film recommendation within 24 hours of the raffle, '
-        f'which will occur on **<t:{coming_monday_timestamp}:F>**. '
-        f'Once you have received your film suggestion, we ask that you watch and review (even just a few thoughts) '
-        f'before the next raffle in two weeks\u2019 time. '
-        f'Keep an eye out for a DM for more info. Happy raffling!'
-    )
-    await new_message.add_reaction(emoji=bot.emoji_for_role)
-    await silent_pin_message(new_message)
-    await db.start_raffle(guild.id, new_message.id)
+        new_message = await raffle_channel.send(
+            f'__**Film Raffle Signups**__\n'
+            f'Want to participate in the next round? Simply react {bot.emoji_for_role} below to join! '
+            f'After you react, please double-check that you have the "{raffle_role.mention}" role. '
+            f'If you don\u2019t, please unreact and react again until you have the role. '
+            f'Please note that you must be able to provide a film recommendation within 24 hours of the raffle, '
+            f'which will occur on **<t:{coming_monday_timestamp}:F>**. '
+            f'Once you have received your film suggestion, we ask that you watch and review (even just a few thoughts) '
+            f'before the next raffle in two weeks\u2019 time. '
+            f'Keep an eye out for a DM for more info. Happy raffling!'
+        )
+        logger.info(f'fr-start: message sent, adding reaction')
+        await new_message.add_reaction(bot.emoji_for_role)
+        logger.info(f'fr-start: pinning message')
+        await silent_pin_message(new_message)
+        logger.info(f'fr-start: saving to db')
+        await db.start_raffle(guild.id, new_message.id)
+        logger.info(f'fr-start: complete!')
+    except Exception as e:
+        logger.error(f'fr-start error: {e}', exc_info=True)
+        await ctx.channel.send(f"Error: {e}")
 
 
 @bot.command(name='fr-pause')
@@ -336,7 +415,7 @@ async def roll_raffle(ctx):
     await db.guild_set_raffle_rolled(guild.id, True)
     await db.guild_remove_raffle_message_id(guild.id)
 
-    ping_tasks = [bot.ping_user(guild, pair[0], pair[1]) for pair in rando_list]
+    ping_tasks = [asyncio.create_task(bot.ping_user(guild, pair[0], pair[1])) for pair in rando_list]
     await asyncio.wait(ping_tasks)
 
 
@@ -438,36 +517,17 @@ async def dump_recs_reviews(ctx):
 async def dump_recs_raw(ctx, with_reviews=False):
     recs = await db.get_all_reccs(ctx.guild.id)
     if not recs:
+        await ctx.channel.send("No raffle entries found.")
         return
     roll_msg = ''
     csv_content = StringIO()
-    csv_review_content = StringIO()
-    naughty_users = StringIO()
     csv_writer = csv.DictWriter(csv_content, fieldnames=['Position', 'Name', 'Year', 'Description'])
     csv_writer.writeheader()
-    if with_reviews:
-        csv_naughty = csv.DictWriter(naughty_users, fieldnames=['naughty_user', 'naughty_user_id', 'recommendation', 'sender'])
-        csv_naughty.writeheader()
-        csv_review_writer = csv.DictWriter(csv_review_content, fieldnames=['sender', 'receiver', 'sender_lb', 'receiver_lb', 'sender_id', 'receiver_id', 'film_title', 'film_id', 'review_link', 'review_rating'])
-        csv_review_writer.writeheader()
     recs = [rec for rec in bot.raffle_entries_to_orig_entry_list(recs) if rec.recomm]
+    if not recs:
+        await ctx.channel.send("No recommendations submitted yet.")
+        return
     logger.info(f'dump-recs: recs={recs}')
-    review_map = {}
-
-    if with_reviews:
-        async with aiohttp.ClientSession() as session:
-            tasks = []
-            for rec in recs:
-                if rec.receiver.lb_username and rec.recomm_identifier:
-                    tasks.append(asyncio.ensure_future(get_user_review(session, rec.receiver.lb_username, rec.recomm_identifier)))
-                elif rec.receiver.lb_username:
-                    tasks.append(asyncio.ensure_future(try_get_user_review(session, rec.receiver.lb_username, rec.recomm)))
-            reviews = await asyncio.gather(*tasks)
-            for review in reviews:
-                if review:
-                    review_map[review.user] = review
-
-    logger.info(f'review_map={review_map}')
 
     def linkify_user(name, lb_username):
         if lb_username is None:
@@ -482,14 +542,12 @@ async def dump_recs_raw(ctx, with_reviews=False):
             continue
 
         movie_title = rec.recomm
-        review = None
 
         sender_name = d_sender.name
         if rec.sender.lb_username:
             sender_name = f'<a href="https://letterboxd.com/{rec.sender.lb_username}">{sender_name}</a>'
         receiver_name = d_receiver.name
         if rec.receiver.lb_username:
-            review = review_map.get(rec.receiver.lb_username)
             receiver_name = f'<a href="https://letterboxd.com/{rec.receiver.lb_username}">{receiver_name}</a>'
 
         movie_split = movie_title.rsplit('(', 1)
@@ -503,47 +561,51 @@ async def dump_recs_raw(ctx, with_reviews=False):
             movie = movie_title
             year = ''
 
-        if review:
-            roll_msg += f'{sender_name} \u00bb {receiver_name} | <b>{movie}</b> ({year}) | <a href="{review.url}">Review</a>\n'
+        film_slug = slugify_film_title(rec.recomm)
+        lb_review_link = None
+        if rec.receiver.lb_username and film_slug:
+            lb_review_link = f'https://letterboxd.com/{rec.receiver.lb_username}/film/{film_slug}/'
+
+        if lb_review_link and with_reviews:
+            roll_msg += f'{sender_name} \u00bb {receiver_name} | <b>{movie}</b> ({year}) | <a href="{lb_review_link}">Review</a>\n'
         else:
             roll_msg += f'{sender_name} \u00bb {receiver_name} | <b>{movie}</b> ({year})\n'
 
         description = f'{linkify_user(d_sender.name, rec.sender.lb_username)} \u00bb {linkify_user(d_receiver.name, rec.receiver.lb_username)}'
-        if review:
-            description += f' <a href="{review.url}">Link to review</a>'
-        elif with_reviews:
-            csv_naughty.writerow({
-                'naughty_user': d_receiver.name,
-                'naughty_user_id': d_receiver.id,
-                'recommendation': rec.recomm,
-                'sender': d_sender.name,
-            })
+        if lb_review_link and with_reviews:
+            description += f' <a href="{lb_review_link}">Link to review</a>'
 
         csv_writer.writerow({"Position": position, "Name": movie, "Year": year, "Description": description})
-
-        if with_reviews:
-            review = review_map.get(rec.receiver.lb_username)
-            csv_review_writer.writerow({
-                'sender': d_sender.name,
-                'receiver': d_receiver.name,
-                'sender_lb': rec.sender.lb_username,
-                'receiver_lb': rec.receiver.lb_username,
-                'sender_id': d_sender.id,
-                'receiver_id': d_receiver.id,
-                'film_title': rec.recomm,
-                'film_id': rec.recomm_identifier,
-                'review_link': review.url if review else None,
-                'review_rating': review.rating if review else None,
-            })
 
     csv_content.seek(0)
     await ctx.channel.send("", file=discord.File(StringIO(roll_msg), "recs.txt"))
     await ctx.channel.send("", file=discord.File(csv_content, "recs.csv"))
-    if with_reviews:
-        csv_review_content.seek(0)
-        await ctx.channel.send("", file=discord.File(csv_review_content, "backup.csv"))
-        naughty_users.seek(0)
-        await ctx.channel.send("", file=discord.File(naughty_users, "naughtylist.csv"))
+
+
+@bot.command(name='masterlist')
+@only_in_debug_channel()
+@privileged()
+@typing_indicator()
+async def masterlist(ctx):
+    """Export the all-time master recommendation list as CSV."""
+    recs = await db.get_master_list()
+    if not recs:
+        await ctx.channel.send("No master recommendations found.")
+        return
+    csv_content = StringIO()
+    csv_writer = csv.DictWriter(csv_content, fieldnames=['Title', 'Year', 'Review'])
+    csv_writer.writeheader()
+    for rec in recs:
+        if rec.count < 5:
+            continue
+        year = rec.year if rec.year else 'NA'
+        csv_writer.writerow({
+            'Title': rec.title,
+            'Year': year,
+            'Review': f'Times this film has been recommended: <strong>{rec.count}</strong>',
+        })
+    csv_content.seek(0)
+    await ctx.channel.send("", file=discord.File(csv_content, "masterlist.csv"))
 
 
 @bot.command(name='warn-mia')
@@ -553,7 +615,7 @@ async def dump_recs_raw(ctx, with_reviews=False):
 async def warn_mia(ctx):
     """Ping everyone who hasn't submitted their recommendation yet."""
     raffle_role = ctx.guild.get_role(raffle_role_id)
-    raffle_channel = bot.get_channel(raffle_channel_id)
+    raffle_channel = ctx.channel
     message = '**Please provide film raffle recommendations to your raffle partner**\n\n'
 
     for member in raffle_role.members:
@@ -572,7 +634,7 @@ async def recc_intercept(ctx, *, movie_query):
         return
     movie_title = ''
     url = None
-    raffle_channel = bot.get_channel(raffle_channel_id)
+    raffle_channel = ctx.channel
     try:
         movie_title, url = await get_movie_title(movie_query, CONFIG.get("TMDB_API_KEY"))
     except Exception:
@@ -591,12 +653,31 @@ async def recc_intercept(ctx, *, movie_query):
     await ctx.author.remove_roles(raffle_role)
     await db.recomm_movie(ctx.guild.id, ctx.author.id, movie_title, url)
 
+    # Update master recommendation count
+    movie_split = movie_title.rsplit('(', 1)
+    if len(movie_split) == 2:
+        m_title = movie_split[0].strip()
+        m_year = movie_split[1].strip(')')
+        if len(m_year) != 4:
+            m_title = movie_title
+            m_year = None
+    else:
+        m_title = movie_title
+        m_year = None
+    await db.increment_master_rec(m_title, m_year)
+
     sender = ctx.guild.get_member(int(raffle_entry.sender_id))
     receiver = ctx.guild.get_member(int(raffle_entry.receiver_id))
     if receiver is None:
         await raffle_channel.send("Your raffle partner seems to have left the server. Guess they don't like you. Don't worry, I do :). So sit tight and wait for the re-rolling tomorrow.")
         return
     await raffle_channel.send(f'{sender.mention} recommended {receiver.mention} "{movie_title}"')
+
+
+@bot.event
+async def on_message(message):
+    logger.info(f'on_message: channel={message.channel.id} author={message.author} content="{message.content[:50]}"')
+    await bot.process_commands(message)
 
 
 @bot.event

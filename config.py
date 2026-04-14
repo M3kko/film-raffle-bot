@@ -34,7 +34,7 @@ Example:
 !setnotes I have Netflix, HBO Max, and Prime in the US. Prefer something under 2 hours and any genre but horror.
 ```
 
-**3.** You’re all set! You’ll receive a DM with your partner and more information on the day of the raffle.
+**3.** Once you’ve completed the steps above, go back to the raffle signup message and react with 🎟️ again to be included in the raffle. You’ll receive a DM with your partner and more information on the day of the raffle.
     """,
     "ADMIN_HELP": """
 ```

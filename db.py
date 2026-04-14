@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, Text, ForeignKey, select, insert, update, delete, or_, Boolean
+from sqlalchemy import create_engine, Column, Text, Integer, ForeignKey, select, insert, update, delete, or_, Boolean, func
 from sqlalchemy.sql import text
 from sqlalchemy.orm import relationship, backref, sessionmaker
 from sqlalchemy.orm import declarative_base
@@ -43,6 +43,15 @@ class Raffle(Base):
     def __repr__(self):
         return f'RaffleEntry<sender_id={self.sender_id} receiver_id={self.receiver_id} recomm="{self.recomm}">'
 
+class MasterRecommendation(Base):
+    __tablename__ = "MasterRecommendation"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    title = Column(Text, nullable=False)
+    year = Column(Text, nullable=True)
+    count = Column(Integer, nullable=False, default=0)
+
+
 class NaughtyList(Base):
     __tablename__ = 'NaughtyList'
 
@@ -57,11 +66,22 @@ class Database:
     engine_url = None
 
     def __init__(self, engine_url, debug=False):
+        # Fly sets postgres:// but SQLAlchemy async needs postgresql+asyncpg://
+        if engine_url and engine_url.startswith("postgres://"):
+            engine_url = engine_url.replace("postgres://", "postgresql+asyncpg://", 1)
+        elif engine_url and engine_url.startswith("postgresql://"):
+            engine_url = engine_url.replace("postgresql://", "postgresql+asyncpg://", 1)
+        # Strip sslmode param if present (asyncpg doesn't support it as a query param)
+        if engine_url and "sslmode=" in engine_url:
+            import re
+            engine_url = re.sub(r'[?&]sslmode=[^&]*', '', engine_url)
+            # Clean up leftover ? or & at the end
+            engine_url = engine_url.rstrip('?&')
         self.engine_url = engine_url
 
     async def init(self):
-        # echo=True in the meanwhile for debugging
-        self.Engine = create_async_engine(self.engine_url)
+        # Fly internal Postgres doesn't use SSL — pass ssl=False to asyncpg
+        self.Engine = create_async_engine(self.engine_url, connect_args={"ssl": False})
 
         async with self.Engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -273,6 +293,34 @@ class Database:
                 user_ids), Raffle.receiver_id.in_(user_ids)))
             await session.execute(stmts)
             await session.commit()
+
+    async def get_master_list(self):
+        async with self.Session() as session:
+            result = await session.execute(
+                select(MasterRecommendation).order_by(MasterRecommendation.count.desc()))
+            return result.scalars().all()
+
+    async def increment_master_rec(self, title, year):
+        async with self.Session() as session:
+            result = await session.execute(
+                select(MasterRecommendation).filter_by(title=title, year=year))
+            rec = result.scalar_one_or_none()
+            if rec:
+                rec.count += 1
+            else:
+                session.add(MasterRecommendation(title=title, year=year, count=1))
+            await session.commit()
+
+    async def seed_master_recs(self, records):
+        """Seed master table from CSV data. Only inserts if table is empty."""
+        async with self.Session() as session:
+            result = await session.execute(select(func.count()).select_from(MasterRecommendation))
+            if result.scalar() > 0:
+                return
+            for title, year, count in records:
+                session.add(MasterRecommendation(title=title, year=year or None, count=count))
+            await session.commit()
+            logger.info(f'Seeded {len(records)} records into MasterRecommendation')
 
     # Delete all recommendations
     async def clear_raffle_db(self, guild_id):

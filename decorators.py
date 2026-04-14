@@ -23,7 +23,7 @@ def privileged():
 
 def only_in_raffle_channel():
     async def predicate(ctx):
-        return ctx.channel.id == CONFIG["GUILD"]["film-raffle-channel-id"]
+        return ctx.channel.id == CONFIG["GUILD"]["film-raffle-channel-id"] or ctx.channel.id == CONFIG["GUILD"].get("debug-channel-id")
     return commands.check(predicate)
 
 def only_in_debug_channel():

@@ -56,6 +56,8 @@ async def get_movie_title(query, tmdb_api_key=None):
             if not results:
                 logger.info(f"TMDB: no results for '{query}'")
                 return '', ''
+            # Sort by popularity descending so well-known films rank first
+            results.sort(key=lambda r: r.get('popularity', 0), reverse=True)
             film = results[0]
             title = film.get('title', '')
             release_date = film.get('release_date', '')
