@@ -56,7 +56,24 @@ async def get_movie_title(query, tmdb_api_key=None):
             if not results:
                 logger.info(f"TMDB: no results for '{query}'")
                 return '', ''
-            film = results[0]
+
+            # Prefer well-known films over obscure shorts with the same title.
+            # TMDB's default order can surface low-vote shorts ahead of the
+            # famous film (e.g. "The Raid" 2012 short vs. "The Raid" 2011).
+            # Rank exact-title matches first, then by vote_count, then popularity.
+            normalized_search = search_query.replace('.', ' ').strip().lower()
+
+            def rank_key(film):
+                film_title = (film.get('title') or '').lower()
+                original_title = (film.get('original_title') or '').lower()
+                exact = film_title == normalized_search or original_title == normalized_search
+                return (
+                    1 if exact else 0,
+                    film.get('vote_count') or 0,
+                    film.get('popularity') or 0,
+                )
+
+            film = max(results, key=rank_key)
             title = film.get('title', '')
             release_date = film.get('release_date', '')
             film_year = release_date[:4] if release_date else ''

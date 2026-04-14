@@ -43,11 +43,13 @@ class Userdata(commands.Cog):
 
 
     @commands.command()
-    async def showinfo(self, ctx):
+    async def showinfo(self, ctx, member: discord.Member = None):
         """
-        Shows the current lb username and notes.
+        Shows the current lb username and notes. Pass a user mention to see
+        someone else's info (e.g. !showinfo @someone).
         """
-        user = await self.db.get_user(ctx.author.id)
+        target = member or ctx.author
+        user = await self.db.get_user(target.id)
         message = ''
         if user:
             if user.lb_username:
@@ -55,9 +57,14 @@ class Userdata(commands.Cog):
             if user.note:
                 message += f'**Note**: {user.note}'
         if message:
+            if member is not None:
+                message = f'**Info for {target.display_name}:**\n' + message
             await ctx.channel.send(message)
         else:
-            await ctx.channel.send('No info set.')
+            if member is not None:
+                await ctx.channel.send(f'No info set for {target.display_name}.')
+            else:
+                await ctx.channel.send('No info set.')
 
     def is_valid_username(self, username):
         # The member’s Letterboxd username. Usernames must be between 2 and 15 characters long

@@ -142,7 +142,7 @@ On SparkHost, set the startup command to `python main.py` (the `Procfile` alread
 | `!fr-naughty-list` | Mods | Debug channel | Lists banned users |
 | `!setlb username` | Anyone | Anywhere | Links your Letterboxd username (required to join raffle) |
 | `!setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
-| `!showinfo` | Anyone | Anywhere | Shows your linked Letterboxd username and notes |
+| `!showinfo [@user]` | Anyone | Anywhere | Shows linked Letterboxd username and notes (yours by default, or the mentioned user's) |
 | `!f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
 
 ---

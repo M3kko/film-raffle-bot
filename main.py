@@ -61,7 +61,7 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
 
             if lb_user1 and lb_user1.lb_username:
                 if lb_user2.lb_username:
-                    message += f'You can use lb-compare to quickly filter films you\u2019ve seen that they haven\u2019t: https://lb-compare.herokuapp.com/{lb_user1.lb_username}/vs/{lb_user2.lb_username}\n'
+                    message += f'You can use letterboxd-diff to quickly filter films you\u2019ve seen that they haven\u2019t: https://letterboxd-diff.streamlit.app/\n'
             else:
                 message += '\n**Be sure to add your letterboxd username using `!setlb` command.**\n'
 
