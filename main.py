@@ -11,7 +11,7 @@ from discord.ext import commands
 import aiohttp
 
 from config import CONFIG
-from lb_bot import get_movie_title, get_user_review, try_get_user_review
+from lb_bot import search_films, get_user_review, try_get_user_review
 from db import Database, Raffle
 from decorators import only_in_debug_channel, only_in_raffle_channel, typing_indicator, privileged
 
@@ -565,38 +565,177 @@ async def warn_mia(ctx):
         await raffle_channel.send(message)
 
 
+class FilmPickerView(discord.ui.View):
+    """Buttons letting the invoking user pick which search result they meant."""
+
+    def __init__(self, author, films, on_pick, timeout=60):
+        super().__init__(timeout=timeout)
+        self.author = author
+        self.on_pick = on_pick
+        self.message = None
+        for i, film in enumerate(films):
+            self.add_item(self._make_pick_button(i, film))
+        cancel = discord.ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
+        cancel.callback = self._cancel
+        self.add_item(cancel)
+
+    def _make_pick_button(self, i, film):
+        button = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.primary)
+
+        async def callback(interaction):
+            self.stop()
+            await self.on_pick(interaction, film)
+
+        button.callback = callback
+        return button
+
+    async def _cancel(self, interaction):
+        self.stop()
+        await interaction.response.edit_message(
+            content='Cancelled — no recommendation saved.', embed=None, view=None)
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.author.id:
+            await interaction.response.send_message(
+                "These aren't your search results to pick from.", ephemeral=True)
+            return False
+        return True
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(
+                    content='Selection timed out — run `!f` again to submit your recommendation.',
+                    embed=None, view=None)
+            except discord.HTTPException:
+                pass
+
+
 @bot.command(name='f', aliases=['film', 'kino', 'F'])
 @only_in_raffle_channel()
 async def recc_intercept(ctx, *, movie_query):
     if not (await db.get_guild(ctx.guild.id)).raffle_rolled:
         return
-    movie_title = ''
-    url = None
     raffle_channel = bot.get_channel(raffle_channel_id)
-    try:
-        movie_title, url = await get_movie_title(movie_query, CONFIG.get("TMDB_API_KEY"))
-    except Exception:
-        logger.error(f"error occurred while getting '{movie_query}'")
-
-    if not movie_title:
-        await raffle_channel.send(f"I do not know about '{movie_query}'. Please make sure you have only included the title of the movie. If there are multiple movies with the same name, include the year next to the name.")
-        return
 
     raffle_entry = await db.get_raffle_entry_by_sender(ctx.guild.id, ctx.author.id)
     if raffle_entry is None:
         await raffle_channel.send("Who are you. I don't know you. Sign up for raffle before rolling next time. smh.")
         return
 
-    raffle_role = ctx.guild.get_role(raffle_role_id)
-    await ctx.author.remove_roles(raffle_role)
-    await db.recomm_movie(ctx.guild.id, ctx.author.id, movie_title, url)
+    async def finalize(movie_title):
+        """Save the recommendation and return the announcement text."""
+        raffle_role = ctx.guild.get_role(raffle_role_id)
+        await ctx.author.remove_roles(raffle_role)
+        await db.recomm_movie(ctx.guild.id, ctx.author.id, movie_title, '')
 
-    sender = ctx.guild.get_member(int(raffle_entry.sender_id))
-    receiver = ctx.guild.get_member(int(raffle_entry.receiver_id))
-    if receiver is None:
-        await raffle_channel.send("Your raffle partner seems to have left the server. Guess they don't like you. Don't worry, I do :). So sit tight and wait for the re-rolling tomorrow.")
+        receiver = ctx.guild.get_member(int(raffle_entry.receiver_id))
+        if receiver is None:
+            return "Your raffle partner seems to have left the server. Guess they don't like you. Don't worry, I do :). So sit tight and wait for the re-rolling tomorrow."
+        return f'{ctx.author.mention} recommended {receiver.mention} "{movie_title}"'
+
+    tmdb_api_key = CONFIG.get("TMDB_API_KEY")
+    if not tmdb_api_key:
+        # No API key — accept whatever the user typed, like before
+        movie_title = movie_query.replace('.', ' ').strip()
+        if movie_title:
+            await raffle_channel.send(await finalize(movie_title))
         return
-    await raffle_channel.send(f'{sender.mention} recommended {receiver.mention} "{movie_title}"')
+
+    try:
+        films = await search_films(movie_query, tmdb_api_key, limit=5)
+    except Exception:
+        logger.exception(f"error occurred while searching for '{movie_query}'")
+        films = []
+
+    if not films:
+        await raffle_channel.send(f"I do not know about '{movie_query}'. Please make sure you have only included the title of the movie. If there are multiple movies with the same name, include the year next to the name.")
+        return
+
+    if len(films) == 1:
+        await raffle_channel.send(await finalize(films[0].display))
+        return
+
+    async def pick(interaction, film):
+        announcement = await finalize(film.display)
+        await interaction.response.edit_message(content=announcement, embed=None, view=None)
+
+    view = FilmPickerView(ctx.author, films, pick)
+    view.message = await raffle_channel.send(embed=_picker_embed(films), view=view)
+
+
+def _picker_embed(films):
+    return discord.Embed(
+        title='Which film do you mean?',
+        description='\n'.join(
+            f'**{i + 1}.** [{film.display}]({film.url})' for i, film in enumerate(films)),
+    )
+
+
+@bot.command(name='test-picker')
+@only_in_debug_channel()
+@privileged()
+async def test_picker(ctx, *, movie_query='sunshine 2024'):
+    """
+    Test the button flow end-to-end: search, pick a film, write it to the
+    database, then read it back and show what the database actually contains.
+    Requires you to have a raffle entry (be signed up and rolled).
+    """
+    films = await search_films(movie_query, CONFIG.get("TMDB_API_KEY"), limit=5)
+    if not films:
+        await ctx.channel.send(f"TMDB found nothing for '{movie_query}', try another query.")
+        return
+
+    async def pick(interaction, film):
+        await db.recomm_movie(ctx.guild.id, ctx.author.id, film.display, '')
+
+        # Read back from the DB — this is the value actually stored, not the
+        # value we just tried to write
+        entry = await db.get_raffle_entry_by_sender(ctx.guild.id, ctx.author.id)
+        if entry is None:
+            await interaction.response.edit_message(
+                content=(f'You picked "{film.display}", but you have no raffle entry, '
+                         f'so nothing was written to the database.'),
+                embed=None, view=None)
+            return
+
+        saved_recomm = entry.recomm
+        await interaction.response.edit_message(
+            content=(f'✅ You picked "{film.display}".\n'
+                     f'The database now says your recommendation is: **{saved_recomm}**'),
+            embed=None, view=None)
+
+    view = FilmPickerView(ctx.author, films, pick)
+    view.message = await ctx.channel.send(embed=_picker_embed(films), view=view)
+
+
+@bot.command(name='test-picker-wrong-user')
+@only_in_debug_channel()
+@privileged()
+async def test_picker_wrong_user(ctx, *, movie_query='sunshine 2024'):
+    """
+    Test the wrong-user rejection: the picker is owned by a random fake user
+    ID, so any real click fails the ownership check and you should see the
+    ephemeral "not yours" message.
+    """
+    films = await search_films(movie_query, CONFIG.get("TMDB_API_KEY"), limit=5)
+    if not films:
+        await ctx.channel.send(f"TMDB found nothing for '{movie_query}', try another query.")
+        return
+
+    fake_owner = discord.Object(id=random.randint(10**17, 10**18))
+
+    async def pick(interaction, film):
+        # Unreachable unless the ownership check is broken
+        await interaction.response.edit_message(
+            content='❌ BUG: the pick went through even though you are not the owner!',
+            embed=None, view=None)
+
+    view = FilmPickerView(fake_owner, films, pick)
+    view.message = await ctx.channel.send(
+        content=f'This picker belongs to fake user ID `{fake_owner.id}` — '
+                f'clicking any button should show you an ephemeral rejection.',
+        embed=_picker_embed(films), view=view)
 
 
 @bot.event

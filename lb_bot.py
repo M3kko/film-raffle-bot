@@ -3,6 +3,7 @@ import logging
 import re
 from re import fullmatch
 from dataclasses import dataclass
+from datetime import datetime
 
 import aiohttp
 
@@ -21,9 +22,128 @@ def prettyprint_movie(title, year):
     return title
 
 
+@dataclass
+class FilmSearchResult:
+    tmdb_id: int
+    title: str = None
+    year: int = None
+
+    @property
+    def url(self):
+        return f'https://www.themoviedb.org/movie/{self.tmdb_id}'
+
+    @property
+    def display(self):
+        return prettyprint_movie(self.title, self.year)
+
+
+def _parse_year_hint(query):
+    """
+    Split a trailing year off the query: "sunshine 2024", "sunshine (2024)"
+    and "vertigo 58" -> ("sunshine", 2024) / ("vertigo", 1958). Returns
+    (query, None) if there's no trailing year or the query is nothing but a
+    year (e.g. the film "2012"). A two-digit year can also be part of a title
+    (Apollo 13) — search_films always queries the full raw string too, so
+    those still match.
+    """
+    query = query.strip()
+    m = re.fullmatch(r'(.+?)\s+\(?((?:18|19|20)\d{2})\)?', query)
+    if m:
+        return m.group(1), int(m.group(2))
+    m = re.fullmatch(r'(.+?)\s+\(?(\d{2})\)?', query)
+    if m:
+        yy = int(m.group(2))
+        century = 2000 if yy <= datetime.now().year % 100 + 1 else 1900
+        return m.group(1), century + yy
+    return query, None
+
+
+async def _tmdb_search(session, tmdb_api_key, search_query, primary_release_year=None):
+    params = {'api_key': tmdb_api_key, 'query': search_query}
+    if primary_release_year:
+        params['primary_release_year'] = primary_release_year
+    async with session.get(TMDB_SEARCH_URL, params=params) as resp:
+        if resp.status >= 400:
+            logger.error(f"TMDB returned {resp.status} for query '{search_query}'")
+            return []
+        data = await resp.json()
+    return data.get('results', [])
+
+
+async def search_films(query, tmdb_api_key, limit=5):
+    """
+    Search TMDB for films matching the query, best matches first.
+
+    A trailing year ("sunshine 2024" / "sunshine (2024)") is used as a hint:
+    we search the bare title, the title restricted to that release year, and
+    the full raw query, then merge. Ranking favours exact-title matches and
+    films released at/near the hinted year, then vote count and popularity —
+    so well-known films beat obscure shorts, but a year hint beats fame
+    (no more Eternal Sunshine when someone asks for Sunshine (2024)).
+    Returns a list of FilmSearchResult (empty if nothing found or on HTTP error).
+    """
+    query = query.replace('.', ' ').strip()
+    if not query:
+        return []
+    title, year_hint = _parse_year_hint(query)
+
+    async with aiohttp.ClientSession() as session:
+        searches = [_tmdb_search(session, tmdb_api_key, title)]
+        if year_hint:
+            searches.append(_tmdb_search(session, tmdb_api_key, title,
+                                         primary_release_year=year_hint))
+            # The year may be part of the title itself (Blade Runner 2049)
+            searches.append(_tmdb_search(session, tmdb_api_key, query))
+        result_sets = await asyncio.gather(*searches)
+
+    seen = set()
+    results = []
+    for result_set in result_sets:
+        for film in result_set:
+            if film.get('id') not in seen:
+                seen.add(film.get('id'))
+                results.append(film)
+    if not results:
+        logger.info(f"TMDB: no results for '{query}'")
+        return []
+
+    exact_titles = {title.lower(), query.lower()}
+
+    def film_year(film):
+        release_date = film.get('release_date') or ''
+        return int(release_date[:4]) if release_date[:4].isdigit() else None
+
+    def rank_key(film):
+        titles = {(film.get('title') or '').lower(),
+                  (film.get('original_title') or '').lower()}
+        exact = bool(titles & exact_titles)
+        year_score = 0
+        y = film_year(film)
+        if year_hint and y:
+            if y == year_hint:
+                year_score = 2
+            elif abs(y - year_hint) <= 1:
+                # Letterboxd and TMDB often disagree by a year on festival
+                # releases, so near misses still count
+                year_score = 1
+        return (
+            (2 if exact else 0) + year_score,
+            film.get('vote_count') or 0,
+            film.get('popularity') or 0,
+        )
+
+    results.sort(key=rank_key, reverse=True)
+
+    return [FilmSearchResult(tmdb_id=film.get('id'),
+                             title=film.get('title', ''),
+                             year=film_year(film))
+            for film in results[:limit]]
+
+
 async def get_movie_title(query, tmdb_api_key=None):
     """
-    Search for a film title. Uses TMDB API if a key is configured,
+    Legacy TMDB title lookup, kept as a backup in case Letterboxd search
+    (see search_films) breaks. Uses TMDB API if a key is configured,
     otherwise returns the query as-is (normalised).
     Returns (title_string, letterboxd_url_or_empty).
     """

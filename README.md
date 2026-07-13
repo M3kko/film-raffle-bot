@@ -7,3 +7,6 @@ A helper discord bot for the bi-weekly film raffle game in r/Letterboxd discord 
 - Copy `config.py.sample` to `config.py` and fill out the missing fields.
 - Install requirements.
 - Run the bot.
+
+See [SETUP.md](SETUP.md) for full setup and deployment, and
+[TESTING.md](TESTING.md) for testing the film search and picker in Discord.
