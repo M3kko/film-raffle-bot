@@ -521,7 +521,7 @@ async def dump_recs_raw(ctx, with_reviews=False):
         return
     roll_msg = ''
     csv_content = StringIO()
-    csv_writer = csv.DictWriter(csv_content, fieldnames=['Position', 'Name', 'Year', 'Description'])
+    csv_writer = csv.DictWriter(csv_content, fieldnames=['Position', 'Name', 'Year', 'tmdbID', 'Description'])
     csv_writer.writeheader()
     recs = [rec for rec in bot.raffle_entries_to_orig_entry_list(recs) if rec.recomm]
     if not recs:
@@ -566,16 +566,21 @@ async def dump_recs_raw(ctx, with_reviews=False):
         if rec.receiver.lb_username and film_slug:
             lb_review_link = f'https://letterboxd.com/{rec.receiver.lb_username}/film/{film_slug}/'
 
+        tmdb_id = rec.recomm_identifier or ''
+        movie_html = f'<b>{movie}</b>'
+        if tmdb_id:
+            movie_html = f'<a href="https://letterboxd.com/tmdb/{tmdb_id}">{movie_html}</a>'
+
         if lb_review_link and with_reviews:
-            roll_msg += f'{sender_name} \u00bb {receiver_name} | <b>{movie}</b> ({year}) | <a href="{lb_review_link}">Review</a>\n'
+            roll_msg += f'{sender_name} \u00bb {receiver_name} | {movie_html} ({year}) | <a href="{lb_review_link}">Review</a>\n'
         else:
-            roll_msg += f'{sender_name} \u00bb {receiver_name} | <b>{movie}</b> ({year})\n'
+            roll_msg += f'{sender_name} \u00bb {receiver_name} | {movie_html} ({year})\n'
 
         description = f'{linkify_user(d_sender.name, rec.sender.lb_username)} \u00bb {linkify_user(d_receiver.name, rec.receiver.lb_username)}'
         if lb_review_link and with_reviews:
             description += f' <a href="{lb_review_link}">Link to review</a>'
 
-        csv_writer.writerow({"Position": position, "Name": movie, "Year": year, "Description": description})
+        csv_writer.writerow({"Position": position, "Name": movie, "Year": year, "tmdbID": tmdb_id, "Description": description})
 
     csv_content.seek(0)
     await ctx.channel.send("", file=discord.File(StringIO(roll_msg), "recs.txt"))
@@ -685,11 +690,12 @@ async def recc_intercept(ctx, *, movie_query):
         await raffle_channel.send("Who are you. I don't know you. Sign up for raffle before rolling next time. smh.")
         return
 
-    async def finalize(movie_title):
+    async def finalize(movie_title, film=None):
         """Save the recommendation and return the announcement text."""
         raffle_role = ctx.guild.get_role(raffle_role_id)
         await ctx.author.remove_roles(raffle_role)
-        await db.recomm_movie(ctx.guild.id, ctx.author.id, movie_title, '')
+        await db.recomm_movie(ctx.guild.id, ctx.author.id, movie_title,
+                              str(film.tmdb_id) if film else '')
 
         # Update master recommendation count
         movie_split = movie_title.rsplit('(', 1)
@@ -707,7 +713,10 @@ async def recc_intercept(ctx, *, movie_query):
         receiver = ctx.guild.get_member(int(raffle_entry.receiver_id))
         if receiver is None:
             return "Your raffle partner seems to have left the server. Guess they don't like you. Don't worry, I do :). So sit tight and wait for the re-rolling tomorrow."
-        return f'{ctx.author.mention} recommended {receiver.mention} "{movie_title}"'
+        announcement = f'{ctx.author.mention} recommended {receiver.mention} "{movie_title}"'
+        if film:
+            announcement += f'\n<{film.lb_url}>'
+        return announcement
 
     tmdb_api_key = CONFIG.get("TMDB_API_KEY")
     if not tmdb_api_key:
@@ -728,11 +737,11 @@ async def recc_intercept(ctx, *, movie_query):
         return
 
     if len(films) == 1:
-        await raffle_channel.send(await finalize(films[0].display))
+        await raffle_channel.send(await finalize(films[0].display, films[0]))
         return
 
     async def pick(interaction, film):
-        announcement = await finalize(film.display)
+        announcement = await finalize(film.display, film)
         await interaction.response.edit_message(content=announcement, embed=None, view=None)
 
     view = FilmPickerView(ctx.author, films, pick)
@@ -743,7 +752,7 @@ def _picker_embed(films):
     return discord.Embed(
         title='Which film do you mean?',
         description='\n'.join(
-            f'**{i + 1}.** [{film.display}]({film.url})' for i, film in enumerate(films)),
+            f'**{i + 1}.** [{film.display}]({film.lb_url})' for i, film in enumerate(films)),
     )
 
 
@@ -762,7 +771,7 @@ async def test_picker(ctx, *, movie_query='sunshine 2024'):
         return
 
     async def pick(interaction, film):
-        await db.recomm_movie(ctx.guild.id, ctx.author.id, film.display, '')
+        await db.recomm_movie(ctx.guild.id, ctx.author.id, film.display, str(film.tmdb_id))
 
         # Read back from the DB — this is the value actually stored, not the
         # value we just tried to write

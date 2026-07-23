@@ -29,8 +29,9 @@ class FilmSearchResult:
     year: int = None
 
     @property
-    def url(self):
-        return f'https://www.themoviedb.org/movie/{self.tmdb_id}'
+    def lb_url(self):
+        # Letterboxd redirects /tmdb/<id> (and /imdb/<id>) to the film's page
+        return f'{LB_BASE_URL}/tmdb/{self.tmdb_id}'
 
     @property
     def display(self):
