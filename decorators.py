@@ -10,14 +10,10 @@ def privileged():
         if ctx.guild == None:
             return False
 
-        found_user_in_priv = False
-        for role in CONFIG["GUILD"]["privileged-roles"]:
-            priv_role = ctx.guild.get_role(role)
-            if priv_role:
-                if ctx.author in priv_role.members:
-                    found_user_in_priv = True
-                    break
-        return found_user_in_priv
+        # Check the invoking member's own roles; role.members is empty without the Server Members intent.
+        privileged_roles = set(CONFIG["GUILD"]["privileged-roles"])
+        author_roles = getattr(ctx.author, 'roles', [])
+        return any(role.id in privileged_roles for role in author_roles)
     return commands.check(predicate)
 
 
@@ -34,8 +30,8 @@ def only_in_debug_channel():
 def typing_indicator():
     def wrapper(func):
         @functools.wraps(func)
-        async def wrapped(ctx, *args):
+        async def wrapped(ctx, *args, **kwargs):
             async with ctx.typing():
-                return await func(ctx, *args)
+                return await func(ctx, *args, **kwargs)
         return wrapped
     return wrapper

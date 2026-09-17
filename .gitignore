@@ -8,3 +8,4 @@ test.db
 .env-test-bean
 
 .vscode
+.DS_Store

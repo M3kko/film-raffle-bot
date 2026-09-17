@@ -14,17 +14,18 @@
 2. Go to the **Bot** section in the left sidebar.
 3. Click **Add Bot**, confirm.
 4. Under **Token**, click **Reset Token** and copy it — you'll need this later. Keep it secret.
-5. Under **Privileged Gateway Intents**, enable **all three**:
-   - Presence Intent
-   - Server Members Intent
-   - Message Content Intent
+5. Under **Privileged Gateway Intents**, leave **all three off**. The bot needs no privileged
+   intents: commands are slash commands, and members are looked up by ID from signup reactions and
+   the database rather than from role member lists.
 
 ---
 
 ## 2. Invite the Bot to Your Server
 
 1. Go to **OAuth2 → URL Generator** in the left sidebar.
-2. Under **Scopes**, check `bot`.
+2. Under **Scopes**, check both `bot` and `applications.commands`. Without `applications.commands`
+   the slash commands will not appear in your server. If the bot was invited before with only
+   `bot`, open the new URL and authorize again; you do not need to kick the bot first.
 3. Under **Bot Permissions**, check:
    - Send Messages
    - Read Message History
@@ -69,6 +70,7 @@ CONFIG["GUILD"] = {
     "film-raffle-channel-id": 123456789,      # channel ID (integer)
     "privileged-roles": [123456789, 987654321], # list of mod role IDs
     "debug-channel-id": 123456789,            # optional mod-only channel
+    "guild-id": 123456789,                    # optional; makes slash commands appear instantly
 }
 
 CONFIG["BOT"] = {
@@ -89,7 +91,7 @@ CONFIG["TMDB_API_KEY"] = ""
 
 ### TMDB API Key (recommended, free)
 
-The `!f` command lets raffle participants submit a film recommendation. Without a TMDB key, it accepts whatever the user types as the title with no validation or normalization.
+The `/f` command lets raffle participants submit a film recommendation. Without a TMDB key, it accepts whatever the user types as the title with no validation or normalization.
 
 With a TMDB key, it looks up the film and saves the canonical title and year (e.g. "vertigo 58" → "Vertigo (1958)").
 
@@ -102,7 +104,7 @@ To get one:
 
 The original bot scraped Letterboxd to fetch film titles and user reviews. Letterboxd now blocks all automated requests with Cloudflare bot protection, so this no longer works regardless of credentials.
 
-The affected feature is `!dump-recs-reviews` (fetches each participant's Letterboxd review of their assigned film). Everything else works fine without it.
+The affected feature is `/dump-recs-reviews` (fetches each participant's Letterboxd review of their assigned film). Everything else works fine without it.
 
 If Letterboxd ever provides a public API or you obtain an approved key from them, the `get_user_review` function in `lb_bot.py` is already wired up to use it.
 
@@ -128,30 +130,34 @@ On SparkHost, set the startup command to `python main.py` (the `Procfile` alread
 
 ## Command Reference
 
+All commands are slash commands: type `/` in Discord and pick one. The old text form still works if
+you @mention the bot instead of using `!` (e.g. `@FilmRaffleBot fr-start`), since Discord delivers
+message content to bots that are mentioned even without the Message Content Intent.
+
 | Command | Who | Where | What it does |
 |---|---|---|---|
-| `!fr-start` | Mods | Raffle channel | Posts the signup message with 🎟️ react to join |
-| `!fr-roll` | Mods | Raffle channel | Randomly pairs participants and DMs everyone their partner |
-| `!fr-reroll` | Mods | Raffle channel | Re-pairs anyone whose partner went MIA |
-| `!fr-pause` | Mods | Raffle channel | Pauses rec submission |
-| `!fr-resume` | Mods | Raffle channel | Resumes rec submission |
-| `!warn-mia` | Mods | Raffle channel | Pings everyone who hasn't submitted yet |
-| `!dump-recs` | Mods | Debug channel | Exports all recommendations as a CSV |
-| `!fr-ban @user` | Mods | Debug channel | Bans a user from future raffles |
-| `!fr-unban @user` | Mods | Debug channel | Unbans a user |
-| `!fr-naughty-list` | Mods | Debug channel | Lists banned users |
-| `!setlb username` | Anyone | Anywhere | Links your Letterboxd username (required to join raffle) |
-| `!setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
-| `!showinfo [@user]` | Anyone | Anywhere | Shows linked Letterboxd username and notes (yours by default, or the mentioned user's) |
-| `!f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
+| `/fr-start` | Mods | Raffle channel | Posts the signup message with 🎟️ react to join |
+| `/fr-roll` | Mods | Raffle channel | Randomly pairs participants and DMs everyone their partner |
+| `/fr-reroll` | Mods | Raffle channel | Re-pairs anyone whose partner went MIA |
+| `/fr-pause` | Mods | Raffle channel | Pauses rec submission |
+| `/fr-resume` | Mods | Raffle channel | Resumes rec submission |
+| `/warn-mia` | Mods | Raffle channel | Pings everyone who hasn't submitted yet |
+| `/dump-recs` | Mods | Debug channel | Exports all recommendations as a CSV |
+| `/fr-ban @user` | Mods | Debug channel | Bans a user from future raffles |
+| `/fr-unban @user` | Mods | Debug channel | Unbans a user |
+| `/fr-naughty-list` | Mods | Debug channel | Lists banned users |
+| `/setlb username` | Anyone | Anywhere | Links your Letterboxd username (required to join raffle) |
+| `/setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
+| `/showinfo [@user]` | Anyone | Anywhere | Shows linked Letterboxd username and notes (yours by default, or the mentioned user's) |
+| `/f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
 
 ---
 
 ## Typical Raffle Flow
 
-1. Mod runs `!fr-start` — bot posts signup message
-2. Members react 🎟️ to sign up (they must have set `!setlb` first)
-3. When signup period ends, mod runs `!fr-roll` — bot pairs everyone and DMs them
-4. Participants use `!f Film Title (Year)` to submit their recommendation
-5. If someone goes MIA after 24 hours, mod runs `!fr-reroll`
-6. Mod runs `!dump-recs` to export the full list at the end
+1. Mod runs `/fr-start` — bot posts signup message
+2. Members react 🎟️ to sign up (they must have set `/setlb` first)
+3. When signup period ends, mod runs `/fr-roll` — bot pairs everyone and DMs them
+4. Participants use `/f Film Title (Year)` to submit their recommendation
+5. If someone goes MIA after 24 hours, mod runs `/fr-reroll`
+6. Mod runs `/dump-recs` to export the full list at the end

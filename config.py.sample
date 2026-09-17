@@ -4,6 +4,9 @@ CONFIG["GUILD"] = {
     "film-raffle-role-id": ,
     "film-raffle-channel-id": ,
     "privileged-roles": [],
+    # Optional: your server ID. When set, slash commands sync to this server instantly instead of
+    # globally (global sync can take up to an hour to show up).
+    # "guild-id": ,
 }
 
 CONFIG["BOT"] = {

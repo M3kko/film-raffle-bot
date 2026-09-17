@@ -1,4 +1,4 @@
-# Testing the film picker (`!f` and friends)
+# Testing the film picker (`/f` and friends)
 
 How to verify the film search, the embed + button picker, and the database
 write, directly in Discord against the deployed bot.
@@ -11,7 +11,7 @@ write, directly in Discord against the deployed bot.
   up and a raffle has been rolled with you in it. Without one, the test
   command will tell you nothing was written (that's expected, not a bug).
 
-> ⚠️ `!test-picker` writes to your real raffle entry. Don't run it mid-raffle
+> ⚠️ `/test-picker` writes to your real raffle entry. Don't run it mid-raffle
 > if you've already submitted a recommendation you care about — it will be
 > overwritten.
 
@@ -48,7 +48,7 @@ saved."* No database write, no role change.
 ```
 
 Don't click anything for **60 seconds** → the message edits to *"Selection
-timed out — run `!f` again to submit your recommendation."* and the buttons
+timed out — run `/f` again to submit your recommendation."* and the buttons
 disappear. No database write.
 
 ## 4. Wrong-user rejection
@@ -64,7 +64,7 @@ can see, and the picker stays active. If a pick ever goes through, the
 message replaces itself with a ❌ BUG warning — that means the ownership
 check is broken.
 
-You can also test this on a real picker: run `!test-picker` and have someone
+You can also test this on a real picker: run `/test-picker` and have someone
 else click — they should get the same rejection.
 
 ## 5. Search quality spot-checks
@@ -75,12 +75,12 @@ disagree on release year):
 
 | Query | Expected top result |
 |---|---|
-| `!test-picker sunshine 2024` | Sunshine (2025) — TMDB dates it 2025; same film Letterboxd calls 2024. Eternal Sunshine should NOT be near the top |
-| `!test-picker sunshine (2024)` | Same as above |
-| `!test-picker vertigo 58` | Vertigo (1958) |
-| `!test-picker blade runner 2049` | Blade Runner 2049 (2017) — number is part of the title, not a year |
-| `!test-picker apollo 13` | Apollo 13 (1995) — exact title beats the bogus "2013" year guess |
-| `!test-picker the raid` | The Raid (2011/2012), not the obscure short of the same name |
+| `/test-picker sunshine 2024` | Sunshine (2025) — TMDB dates it 2025; same film Letterboxd calls 2024. Eternal Sunshine should NOT be near the top |
+| `/test-picker sunshine (2024)` | Same as above |
+| `/test-picker vertigo 58` | Vertigo (1958) |
+| `/test-picker blade runner 2049` | Blade Runner 2049 (2017) — number is part of the title, not a year |
+| `/test-picker apollo 13` | Apollo 13 (1995) — exact title beats the bogus "2013" year guess |
+| `/test-picker the raid` | The Raid (2011/2012), not the obscure short of the same name |
 
 ## 6. The real command
 

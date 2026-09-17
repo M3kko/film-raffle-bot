@@ -7,7 +7,9 @@ import os
 import csv
 from datetime import datetime, timedelta, timezone
 from io import StringIO
+from typing import Optional
 
+from discord import app_commands
 from discord.ext import commands
 import aiohttp
 
@@ -34,13 +36,112 @@ class MyClient(commands.Bot):
         await self.add_cog(Userdata(db))
         await self.add_cog(Usercontrol(db))
         await seed_master_from_csv()
+        await self.sync_app_commands()
+
+    async def sync_app_commands(self):
+        """Register slash commands with Discord.
+
+        With CONFIG["GUILD"]["guild-id"] set, commands are synced to that guild and show up
+        immediately. Without it they are synced globally, which can take up to an hour to appear.
+        """
+        guild_id = CONFIG["GUILD"].get("guild-id")
+        try:
+            if guild_id:
+                guild = discord.Object(id=int(guild_id))
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+            else:
+                synced = await self.tree.sync()
+            logger.info(f'synced {len(synced)} slash commands (guild-id={guild_id})')
+        except discord.HTTPException:
+            logger.exception('failed to sync slash commands; is the bot invited with the applications.commands scope?')
+
+    # ---- Member lookups without the Server Members intent ----
+    # Discord declined the privileged Server Members intent for this app, so the member cache is
+    # nearly empty and the role member lists are unavailable. Everything below works from IDs the
+    # bot already knows (reactions, database rows, the invoking user) plus single-member REST fetches,
+    # which Discord allows without the intent.
+
+    async def fetch_member(self, guild, user_id):
+        """Return the guild Member for an ID, or None if they are no longer in the server."""
+        member = guild.get_member(int(user_id))
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(int(user_id))
+        except discord.NotFound:
+            return None
+
+    async def fetch_user_by_id(self, user_id):
+        """Return the User for an ID (cache first, then REST), or None if the account is gone."""
+        user = self.get_user(int(user_id))
+        if user is not None:
+            return user
+        try:
+            return await self.fetch_user(int(user_id))
+        except discord.NotFound:
+            return None
+
+    async def get_signup_message(self, guild):
+        """The current round's signup message, or None if there is no open signup."""
+        db_guild = await db.get_guild(guild.id)
+        if db_guild is None or db_guild.raffle_message_id is None:
+            return None
+        channel = guild.get_channel(self.raffle_channel_id)
+        if channel is None:
+            return None
+        try:
+            return await channel.fetch_message(int(db_guild.raffle_message_id))
+        except discord.NotFound:
+            return None
+
+    async def get_signup_reactor_ids(self, guild):
+        """IDs of everyone who reacted with the ticket emoji on the current signup message."""
+        message = await self.get_signup_message(guild)
+        if message is None:
+            return []
+        ids = []
+        for reaction in message.reactions:
+            if str(reaction.emoji) != str(self.emoji_for_role):
+                continue
+            async for user in reaction.users(limit=None):
+                if not user.bot:
+                    ids.append(user.id)
+        return ids
+
+    async def get_participants(self, guild):
+        """Members signed up for the current round.
+
+        Candidates are the people who reacted on the signup message; each is fetched to confirm
+        they are still in the server and still hold the raffle role (mods may remove it by hand).
+        """
+        raffle_role = guild.get_role(self.raffle_role_id)
+        participants = []
+        for user_id in await self.get_signup_reactor_ids(guild):
+            member = await self.fetch_member(guild, user_id)
+            if member is not None and raffle_role in member.roles:
+                participants.append(member)
+        logger.info(f'get_participants: {len(participants)} members hold the raffle role')
+        return participants
 
     async def clear_raffle_role(self, guild, channel=None):
-        """Remove raffle role from all members. Runs as a background task."""
+        """Remove the raffle role from everyone who might still hold it. Runs as a background task.
+
+        Candidates are last round's raffle entries plus anyone reacted on an open signup message.
+        """
         raffle_role = guild.get_role(self.raffle_role_id)
-        if not raffle_role or not raffle_role.members:
+        if not raffle_role:
             return
-        members = list(raffle_role.members)
+        candidate_ids = {int(entry.sender_id) for entry in await db.get_all_reccs(guild.id)}
+        candidate_ids.update(await self.get_signup_reactor_ids(guild))
+        members = []
+        for user_id in candidate_ids:
+            member = await self.fetch_member(guild, user_id)
+            if member is not None and raffle_role in member.roles:
+                members.append(member)
+        if not members:
+            logger.info('clear_raffle_role: nobody holds the raffle role')
+            return
         total = len(members)
         logger.info(f'clear_raffle_role: queued removal of {total} members')
         if channel:
@@ -62,7 +163,7 @@ class MyClient(commands.Bot):
             await channel.send(f"Done clearing raffle role. Removed: {removed}, Failed: {failed}")
 
     async def ping_user(self, guild, user1, user2):
-        member = guild.get_member(user1.id)
+        member = user1 if isinstance(user1, discord.Member) else await self.fetch_member(guild, user1.id)
         raffle_channel = guild.get_channel(CONFIG["GUILD"]["film-raffle-channel-id"])
 
         if member is None:
@@ -85,11 +186,11 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
                 if lb_user2.lb_username:
                     message += f'You can use letterboxd-diff to quickly filter films you\u2019ve seen that they haven\u2019t: https://letterboxd-diff.streamlit.app/\n'
             else:
-                message += '\n**Be sure to add your letterboxd username using `!setlb` command.**\n'
+                message += '\n**Be sure to add your letterboxd username using the `/setlb` command.**\n'
 
-        message += f'\nTo submit your recommendation, head to the r/Letterboxd server {raffle_channel.mention} channel and use the `!f` command. Remember to tag your partner and let them know why you chose the film!'
+        message += f'\nTo submit your recommendation, head to the r/Letterboxd server {raffle_channel.mention} channel and use the `/f` command. Remember to tag your partner and let them know why you chose the film!'
 
-        await user1.send(message)
+        await member.send(message)
 
     def create_random_mapping(self, users):
         """
@@ -172,8 +273,7 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
         else:
             channel = self.get_channel(payload.channel_id)
             message = await channel.fetch_message(payload.message_id)
-            user = self.get_user(payload.user_id)
-            await message.remove_reaction(payload.emoji, user)
+            await message.remove_reaction(payload.emoji, discord.Object(id=payload.user_id))
 
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent):
         if not await self.check_emoji_payload(payload):
@@ -185,7 +285,7 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
             logger.error("role is not defined")
             return
 
-        member = guild.get_member(payload.user_id)
+        member = await self.fetch_member(guild, payload.user_id)
         if member is None:
             logger.warning(f"member of id '{payload.user_id}' not found")
             return
@@ -205,7 +305,7 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
         if payload.message_id != int(db_guild.raffle_message_id):
             logger.info(f'payload message id={payload.message_id} does not match raffle_message_id={db_guild.raffle_message_id}')
             return False
-        if payload.member == self.user:
+        if payload.user_id == self.user.id:
             return False
         if payload.emoji != self.emoji_for_role:
             logger.warning(f"payload emoji does not match: {payload.emoji}")
@@ -219,14 +319,16 @@ The time has come! Please provide your recommendation in the r/Letterboxd server
         return True
 
 
+# No privileged intents. Discord declined Message Content and Server Members for this app, so:
+# - commands are slash commands (the text form still works via @mention or DM, where Discord
+#   delivers content without the intent), and
+# - member lookups go through the helpers on MyClient instead of the member cache / role lists.
 intents = discord.Intents.default()
-intents.members = True
-intents.message_content = True
 
 raffle_channel_id = CONFIG["GUILD"]["film-raffle-channel-id"]
 raffle_role_id = CONFIG["GUILD"]["film-raffle-role-id"]
 
-bot = MyClient(raffle_channel_id, raffle_role_id, command_prefix='!', intents=intents)
+bot = MyClient(raffle_channel_id, raffle_role_id, command_prefix=commands.when_mentioned_or('!'), intents=intents)
 
 
 async def seed_master_from_csv():
@@ -260,6 +362,15 @@ async def silent_pin_message(message: discord.Message):
         logger.warning("don't have perms for pinning message")
 
 
+async def ack(ctx, text):
+    """Reply to a slash invocation that otherwise produces no response to the interaction.
+
+    Prefix invocations are left alone so their behaviour is unchanged.
+    """
+    if ctx.interaction is not None:
+        await ctx.send(text, ephemeral=True)
+
+
 async def unpin_all_bot_messages(ctx):
     pins = await ctx.channel.pins()
     tasks = []
@@ -276,7 +387,7 @@ async def add_guild_if_not_exists(guild_id):
         await db.add_guild(guild_id)
 
 
-async def send_roll_msg(map_list, channel):
+async def send_roll_msg(map_list, ctx):
     pin_tasks = []
     roll_msg = ''
     for pair in map_list:
@@ -287,12 +398,12 @@ async def send_roll_msg(map_list, channel):
             continue
         roll_msg += '{} \u00bb {}\n'.format(pair[0].mention, pair[1].mention)
         if len(roll_msg) > 1950:
-            message = await channel.send(roll_msg)
+            message = await ctx.send(roll_msg)
             pin_tasks.append(asyncio.create_task(silent_pin_message(message)))
             roll_msg = ''
 
     if roll_msg:
-        message = await channel.send(roll_msg)
+        message = await ctx.send(roll_msg)
         pin_tasks.append(asyncio.create_task(silent_pin_message(message)))
     if pin_tasks:
         await asyncio.wait(pin_tasks)
@@ -314,7 +425,7 @@ def get_entry_map(raffle_entries):
     return {entry.sender_id: entry.receiver_id for entry in raffle_entries}
 
 
-@bot.command(name='fr-start')
+@bot.hybrid_command(name='fr-start', description="Start the film raffle: posts the signup message")
 @privileged()
 @only_in_raffle_channel()
 @typing_indicator()
@@ -325,12 +436,8 @@ async def raffle_start(ctx):
         await add_guild_if_not_exists(ctx.guild.id)
         logger.info('fr-start: set raffle_rolled=False')
         await db.guild_set_raffle_rolled(ctx.guild.id, False)
-        raffle_role_check = ctx.guild.get_role(bot.raffle_role_id)
-        logger.info(f'fr-start: raffle_role={raffle_role_check}')
-        if raffle_role_check and raffle_role_check.members:
-            member_count = len(raffle_role_check.members)
-            logger.info(f'fr-start: queuing background role clear for {member_count} members')
-            asyncio.create_task(bot.clear_raffle_role(ctx.guild))
+        logger.info('fr-start: queuing background role clear')
+        asyncio.create_task(bot.clear_raffle_role(ctx.guild))
         logger.info('fr-start: unpinning messages')
         await unpin_all_bot_messages(ctx)
         logger.info('fr-start: setup done, sending signup message')
@@ -366,52 +473,53 @@ async def raffle_start(ctx):
         logger.info(f'fr-start: saving to db')
         await db.start_raffle(guild.id, new_message.id)
         logger.info(f'fr-start: complete!')
+        await ack(ctx, 'Raffle signups posted.')
     except Exception as e:
         logger.error(f'fr-start error: {e}', exc_info=True)
-        await ctx.channel.send(f"Error: {e}")
+        await ctx.send(f"Error: {e}")
 
 
-@bot.command(name='fr-pause')
+@bot.hybrid_command(name='fr-pause', description="Pause film raffle rec collection")
 @privileged()
 @only_in_raffle_channel()
 async def raffle_pause(ctx):
     """Pauses film raffle rec collection."""
     await db.guild_set_raffle_rolled(ctx.guild.id, False)
-    await ctx.channel.send("Film raffle paused.")
+    await ctx.send("Film raffle paused.")
 
 
-@bot.command(name='fr-resume')
+@bot.hybrid_command(name='fr-resume', description="Resume film raffle rec collection")
 @privileged()
 @only_in_raffle_channel()
 async def raffle_resume(ctx):
     """Resumes film raffle rec collection."""
     await db.guild_set_raffle_rolled(ctx.guild.id, True)
-    await ctx.channel.send("Film raffle resumed.")
+    await ctx.send("Film raffle resumed.")
 
 
-@bot.command(name='fr-roll')
+@bot.hybrid_command(name='fr-roll', description="Roll the raffle. DANGER: clears all existing entries. Run dump-recs first")
 @privileged()
 @only_in_raffle_channel()
 async def roll_raffle(ctx):
     """Roll the raffle. DANGER: clears all existing raffle entries. Use dump-recs first."""
+    await ctx.defer()
     guild = ctx.guild
-    raffle_role = guild.get_role(bot.raffle_role_id)
-    users = [member for member in raffle_role.members if not member.bot]
+    users = [member for member in await bot.get_participants(guild) if not member.bot]
     if len(users) < 2:
-        await ctx.channel.send("Not enough users for rolling the raffle.")
+        await ctx.send("Not enough users for rolling the raffle.")
         return
 
     await db.clear_raffle_db(guild.id)
     emoji = bot.get_emoji(774310027359158273) or ''
-    await ctx.channel.send(f"The Senate knows what's best for you. {emoji}")
+    await ctx.send(f"The Senate knows what's best for you. {emoji}")
     rando_list = bot.create_random_mapping(users)
-    await send_roll_msg(rando_list, ctx.channel)
+    await send_roll_msg(rando_list, ctx)
 
     await db.add_raffle_entries([
         Raffle(guild_id=str(guild.id), sender_id=str(pair[0].id), receiver_id=str(pair[1].id), recomm=None)
         for pair in rando_list
     ])
-    await ctx.channel.send("That's all folks! If there's an issue contact the mods, otherwise have fun!")
+    await ctx.send("That's all folks! If there's an issue contact the mods, otherwise have fun!")
     await db.guild_set_raffle_rolled(guild.id, True)
     await db.guild_remove_raffle_message_id(guild.id)
 
@@ -419,13 +527,14 @@ async def roll_raffle(ctx):
     await asyncio.wait(ping_tasks)
 
 
-@bot.command(name='fr-reroll')
+@bot.hybrid_command(name='fr-reroll', description="Re-pair anyone whose partner went MIA")
 @privileged()
 @only_in_raffle_channel()
 async def reroll(ctx):
     """Re-pairs anyone whose partner went MIA."""
+    await ctx.defer()
     if not (await db.get_guild(ctx.guild.id)).raffle_rolled:
-        await ctx.channel.send("Cannot re-roll before rolling.")
+        await ctx.send("Cannot re-roll before rolling.")
         return
 
     guild = ctx.guild
@@ -434,12 +543,16 @@ async def reroll(ctx):
     mia_member_id_set = {str(member.sender_id) for member in mia_members}
 
     raffle_entries = await db.get_all_reccs(guild.id)
+    members = {}
     for entry in raffle_entries:
-        if ctx.guild.get_member(int(entry.sender_id)) is None:
+        member = await bot.fetch_member(guild, entry.sender_id)
+        if member is None:
             mia_member_id_set.add(str(entry.sender_id))
+        else:
+            members[str(entry.sender_id)] = member
 
     if len(raffle_entries) - len(mia_member_id_set) < 2:
-        await ctx.channel.send("Too few people to re-roll.")
+        await ctx.send("Too few people to re-roll.")
         return
 
     entry_map = get_entry_map(raffle_entries)
@@ -455,25 +568,28 @@ async def reroll(ctx):
         next_ = new_entry_list[i + 1]
         if entry_map[curr] != next_:
             tasks.append(asyncio.create_task(db.add_raffle_entry(guild.id, curr, next_)))
-            new_pairings.append((ctx.guild.get_member(int(curr)), ctx.guild.get_member(int(next_))))
+            new_pairings.append((members.get(str(curr)), members.get(str(next_))))
 
     for pair in new_pairings:
+        if pair[0] is None or pair[1] is None:
+            continue
         tasks.append(asyncio.create_task(pair[0].add_roles(raffle_role)))
         tasks.append(asyncio.create_task(bot.ping_user(guild, pair[0], pair[1])))
 
     if new_pairings:
-        await send_roll_msg(new_pairings, ctx.channel)
+        await send_roll_msg(new_pairings, ctx)
     else:
-        await ctx.channel.send("No one to pair.")
+        await ctx.send("No one to pair.")
 
     if tasks:
         await asyncio.wait(tasks)
 
 
-@bot.command(name='debug')
+@bot.hybrid_command(name='debug', description="List MIA participants")
 @privileged()
 @only_in_debug_channel()
 async def debug(ctx):
+    await ctx.defer()
     guild = ctx.guild
     mia_members = await db.get_mia(guild.id)
     mia_member_id_set = {str(member.sender_id) for member in mia_members}
@@ -481,7 +597,7 @@ async def debug(ctx):
 
     raffle_entries = await db.get_all_reccs(guild.id)
     for entry in raffle_entries:
-        if ctx.guild.get_member(int(entry.sender_id)) is None:
+        if await bot.fetch_member(guild, entry.sender_id) is None:
             logger.info(f'user with id={entry.sender_id} left the server')
             mia_member_id_set.add(str(entry.sender_id))
     logger.info(f'final mia_member_id_set={mia_member_id_set}')
@@ -493,10 +609,10 @@ async def debug(ctx):
         except discord.NotFound:
             continue
         message += f'{user.name}\n'
-    await ctx.channel.send(message)
+    await ctx.send(message)
 
 
-@bot.command(name='dump-recs')
+@bot.hybrid_command(name='dump-recs', description="Export all recommendations as CSV")
 @only_in_debug_channel()
 @privileged()
 @typing_indicator()
@@ -505,7 +621,7 @@ async def dump_reccs(ctx):
     await dump_recs_raw(ctx)
 
 
-@bot.command(name='dump-recs-reviews')
+@bot.hybrid_command(name='dump-recs-reviews', description="Export all recommendations with review links as CSV")
 @only_in_debug_channel()
 @privileged()
 @typing_indicator()
@@ -517,7 +633,7 @@ async def dump_recs_reviews(ctx):
 async def dump_recs_raw(ctx, with_reviews=False):
     recs = await db.get_all_reccs(ctx.guild.id)
     if not recs:
-        await ctx.channel.send("No raffle entries found.")
+        await ctx.send("No raffle entries found.")
         return
     roll_msg = ''
     csv_content = StringIO()
@@ -525,7 +641,7 @@ async def dump_recs_raw(ctx, with_reviews=False):
     csv_writer.writeheader()
     recs = [rec for rec in bot.raffle_entries_to_orig_entry_list(recs) if rec.recomm]
     if not recs:
-        await ctx.channel.send("No recommendations submitted yet.")
+        await ctx.send("No recommendations submitted yet.")
         return
     logger.info(f'dump-recs: recs={recs}')
 
@@ -535,8 +651,8 @@ async def dump_recs_raw(ctx, with_reviews=False):
         return f'<a href="https://letterboxd.com/{lb_username}">{name}</a>'
 
     for position, rec in enumerate(recs):
-        d_sender = bot.get_user(int(rec.sender.user_id))
-        d_receiver = bot.get_user(int(rec.receiver.user_id))
+        d_sender = await bot.fetch_user_by_id(rec.sender.user_id)
+        d_receiver = await bot.fetch_user_by_id(rec.receiver.user_id)
         if d_sender is None or d_receiver is None:
             logger.error("sender or receiver not found.")
             continue
@@ -583,11 +699,11 @@ async def dump_recs_raw(ctx, with_reviews=False):
         csv_writer.writerow({"Position": position, "Name": movie, "Year": year, "tmdbID": tmdb_id, "Description": description})
 
     csv_content.seek(0)
-    await ctx.channel.send("", file=discord.File(StringIO(roll_msg), "recs.txt"))
-    await ctx.channel.send("", file=discord.File(csv_content, "recs.csv"))
+    await ctx.send("", file=discord.File(StringIO(roll_msg), "recs.txt"))
+    await ctx.send("", file=discord.File(csv_content, "recs.csv"))
 
 
-@bot.command(name='masterlist')
+@bot.hybrid_command(name='masterlist', description="Export the all-time master recommendation list as CSV")
 @only_in_debug_channel()
 @privileged()
 @typing_indicator()
@@ -595,7 +711,7 @@ async def masterlist(ctx):
     """Export the all-time master recommendation list as CSV."""
     recs = await db.get_master_list()
     if not recs:
-        await ctx.channel.send("No master recommendations found.")
+        await ctx.send("No master recommendations found.")
         return
     csv_content = StringIO()
     csv_writer = csv.DictWriter(csv_content, fieldnames=['Title', 'Year', 'Review'])
@@ -610,26 +726,28 @@ async def masterlist(ctx):
             'Review': f'Times this film has been recommended: <strong>{rec.count}</strong>',
         })
     csv_content.seek(0)
-    await ctx.channel.send("", file=discord.File(csv_content, "masterlist.csv"))
+    await ctx.send("", file=discord.File(csv_content, "masterlist.csv"))
 
 
-@bot.command(name='warn-mia')
+@bot.hybrid_command(name='warn-mia', description="Ping everyone who hasn't submitted their recommendation yet")
 @only_in_raffle_channel()
 @privileged()
 @typing_indicator()
 async def warn_mia(ctx):
     """Ping everyone who hasn't submitted their recommendation yet."""
-    raffle_role = ctx.guild.get_role(raffle_role_id)
-    raffle_channel = ctx.channel
+    mia_entries = await db.get_mia(ctx.guild.id)
+    if not mia_entries:
+        await ctx.send("Everyone has submitted their recommendation.")
+        return
     message = '**Please provide film raffle recommendations to your raffle partner**\n\n'
 
-    for member in raffle_role.members:
-        message += f'{member.mention}\n'
+    for entry in mia_entries:
+        message += f'<@{entry.sender_id}>\n'
         if len(message) > 1950:
-            await raffle_channel.send(message)
+            await ctx.send(message)
             message = ''
     if message:
-        await raffle_channel.send(message)
+        await ctx.send(message)
 
 
 class FilmPickerView(discord.ui.View):
@@ -672,23 +790,25 @@ class FilmPickerView(discord.ui.View):
         if self.message:
             try:
                 await self.message.edit(
-                    content='Selection timed out — run `!f` again to submit your recommendation.',
+                    content='Selection timed out — run `/f` again to submit your recommendation.',
                     embed=None, view=None)
             except discord.HTTPException:
                 pass
 
 
-@bot.command(name='f', aliases=['film', 'kino', 'F'])
+@bot.hybrid_command(name='f', aliases=['film', 'kino', 'F'], description="Submit your film recommendation to your raffle partner")
 @only_in_raffle_channel()
-async def recc_intercept(ctx, *, movie_query):
+@app_commands.describe(movie_query='Film title, optionally followed by the year')
+async def recc_intercept(ctx, *, movie_query: str):
     if not (await db.get_guild(ctx.guild.id)).raffle_rolled:
+        await ack(ctx, "The raffle hasn't been rolled yet, so recommendations aren't open.")
         return
-    raffle_channel = bot.get_channel(raffle_channel_id)
 
     raffle_entry = await db.get_raffle_entry_by_sender(ctx.guild.id, ctx.author.id)
     if raffle_entry is None:
-        await raffle_channel.send("Who are you. I don't know you. Sign up for raffle before rolling next time. smh.")
+        await ctx.send("Who are you. I don't know you. Sign up for raffle before rolling next time. smh.")
         return
+    await ctx.defer()
 
     async def finalize(movie_title, film=None):
         """Save the recommendation and return the announcement text."""
@@ -710,7 +830,7 @@ async def recc_intercept(ctx, *, movie_query):
             m_year = None
         await db.increment_master_rec(m_title, m_year)
 
-        receiver = ctx.guild.get_member(int(raffle_entry.receiver_id))
+        receiver = await bot.fetch_member(ctx.guild, raffle_entry.receiver_id)
         if receiver is None:
             return "Your raffle partner seems to have left the server. Guess they don't like you. Don't worry, I do :). So sit tight and wait for the re-rolling tomorrow."
         announcement = f'{ctx.author.mention} recommended {receiver.mention} "{movie_title}"'
@@ -723,7 +843,7 @@ async def recc_intercept(ctx, *, movie_query):
         # No API key — accept whatever the user typed, like before
         movie_title = movie_query.replace('.', ' ').strip()
         if movie_title:
-            await raffle_channel.send(await finalize(movie_title))
+            await ctx.send(await finalize(movie_title))
         return
 
     try:
@@ -733,11 +853,11 @@ async def recc_intercept(ctx, *, movie_query):
         films = []
 
     if not films:
-        await raffle_channel.send(f"I do not know about '{movie_query}'. Please make sure you have only included the title of the movie. If there are multiple movies with the same name, include the year next to the name.")
+        await ctx.send(f"I do not know about '{movie_query}'. Please make sure you have only included the title of the movie. If there are multiple movies with the same name, include the year next to the name.")
         return
 
     if len(films) == 1:
-        await raffle_channel.send(await finalize(films[0].display, films[0]))
+        await ctx.send(await finalize(films[0].display, films[0]))
         return
 
     async def pick(interaction, film):
@@ -745,7 +865,7 @@ async def recc_intercept(ctx, *, movie_query):
         await interaction.response.edit_message(content=announcement, embed=None, view=None)
 
     view = FilmPickerView(ctx.author, films, pick)
-    view.message = await raffle_channel.send(embed=_picker_embed(films), view=view)
+    view.message = await ctx.send(embed=_picker_embed(films), view=view)
 
 
 def _picker_embed(films):
@@ -756,18 +876,19 @@ def _picker_embed(films):
     )
 
 
-@bot.command(name='test-picker')
+@bot.hybrid_command(name='test-picker', description="Test the film picker end-to-end")
 @only_in_debug_channel()
 @privileged()
-async def test_picker(ctx, *, movie_query='sunshine 2024'):
+async def test_picker(ctx, *, movie_query: str = 'sunshine 2024'):
     """
     Test the button flow end-to-end: search, pick a film, write it to the
     database, then read it back and show what the database actually contains.
     Requires you to have a raffle entry (be signed up and rolled).
     """
+    await ctx.defer()
     films = await search_films(movie_query, CONFIG.get("TMDB_API_KEY"), limit=5)
     if not films:
-        await ctx.channel.send(f"TMDB found nothing for '{movie_query}', try another query.")
+        await ctx.send(f"TMDB found nothing for '{movie_query}', try another query.")
         return
 
     async def pick(interaction, film):
@@ -790,21 +911,22 @@ async def test_picker(ctx, *, movie_query='sunshine 2024'):
             embed=None, view=None)
 
     view = FilmPickerView(ctx.author, films, pick)
-    view.message = await ctx.channel.send(embed=_picker_embed(films), view=view)
+    view.message = await ctx.send(embed=_picker_embed(films), view=view)
 
 
-@bot.command(name='test-picker-wrong-user')
+@bot.hybrid_command(name='test-picker-wrong-user', description="Test the film picker wrong-user rejection")
 @only_in_debug_channel()
 @privileged()
-async def test_picker_wrong_user(ctx, *, movie_query='sunshine 2024'):
+async def test_picker_wrong_user(ctx, *, movie_query: str = 'sunshine 2024'):
     """
     Test the wrong-user rejection: the picker is owned by a random fake user
     ID, so any real click fails the ownership check and you should see the
     ephemeral "not yours" message.
     """
+    await ctx.defer()
     films = await search_films(movie_query, CONFIG.get("TMDB_API_KEY"), limit=5)
     if not films:
-        await ctx.channel.send(f"TMDB found nothing for '{movie_query}', try another query.")
+        await ctx.send(f"TMDB found nothing for '{movie_query}', try another query.")
         return
 
     fake_owner = discord.Object(id=random.randint(10**17, 10**18))
@@ -816,7 +938,7 @@ async def test_picker_wrong_user(ctx, *, movie_query='sunshine 2024'):
             embed=None, view=None)
 
     view = FilmPickerView(fake_owner, films, pick)
-    view.message = await ctx.channel.send(
+    view.message = await ctx.send(
         content=f'This picker belongs to fake user ID `{fake_owner.id}` — '
                 f'clicking any button should show you an ephemeral rejection.',
         embed=_picker_embed(films), view=view)
@@ -824,20 +946,22 @@ async def test_picker_wrong_user(ctx, *, movie_query='sunshine 2024'):
 
 @bot.event
 async def on_message(message):
-    logger.info(f'on_message: channel={message.channel.id} author={message.author} content="{message.content[:50]}"')
+    logger.debug(f'on_message: channel={message.channel.id} author={message.author} content="{message.content[:50]}"')
     await bot.process_commands(message)
 
 
 @bot.event
 async def on_command_error(ctx, error):
     if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.channel.send("Command is missing a required argument.")
+        await ctx.send("Command is missing a required argument.")
     elif isinstance(error, commands.CheckFailure):
         logger.warning("Check failed.")
+        if ctx.interaction is not None:
+            await ctx.send("You can't use that command here.", ephemeral=True)
     elif isinstance(error, commands.CommandNotFound):
         return
     elif isinstance(error, commands.CommandInvokeError):
-        await ctx.channel.send("Command crashed.")
+        await ctx.send("Command crashed.")
         raise error
     else:
         raise error
@@ -845,7 +969,14 @@ async def on_command_error(ctx, error):
 
 async def main():
     await db.init()
-    await bot.start(CONFIG["BOT"]["bot-token"])
+    try:
+        await bot.start(CONFIG["BOT"]["bot-token"])
+    except (discord.PrivilegedIntentsRequired, discord.LoginFailure) as e:
+        # Don't crash-loop: every restart re-attempts a gateway identify, and exceeding Discord's
+        # daily identify limit gets the bot token reset. Wait before letting the supervisor restart us.
+        logger.error(f'cannot start bot: {e}. Fix the token / intents in the developer portal. Sleeping 15 minutes before exit.')
+        await asyncio.sleep(15 * 60)
+        raise
 
 
 if __name__ == '__main__':
