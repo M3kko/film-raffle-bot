@@ -144,7 +144,7 @@ message content to bots that are mentioned even without the Message Content Inte
 | `/warn-mia` | Mods | Raffle channel | Pings everyone who hasn't submitted yet |
 | `/dump-recs` | Mods | Debug channel | Exports all recommendations as a CSV |
 | `/fr-ban @user` | Mods | Debug channel | Bans a user from future raffles |
-| `/fr-unban @user` | Mods | Debug channel | Unbans a user |
+| `/fr-unban user` | Mods | Debug channel | Unbans a user (autocompletes from the naughty list, so users who left the server can be removed too) |
 | `/fr-naughty-list` | Mods | Debug channel | Lists banned users |
 | `/setlb username` | Anyone | Anywhere | Links your Letterboxd username (required to join raffle) |
 | `/setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
