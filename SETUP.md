@@ -33,6 +33,7 @@
    - Manage Roles
    - Pin Messages
    - Embed Links
+   - Send Messages in Threads (for Film Club nominations posted into a thread)
 4. Copy the generated URL at the bottom and open it in your browser to invite the bot to your server.
 
 ---
@@ -150,6 +151,7 @@ message content to bots that are mentioned even without the Message Content Inte
 | `/setnotes` | Anyone | Anywhere | Add preferences for your recommender (streaming services, genres, etc.) |
 | `/showinfo [@user]` | Anyone | Anywhere | Shows linked Letterboxd username and notes (yours by default, or the mentioned user's) |
 | `/f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
+| `/fc-form channel [title] [question]` | Mods | Anywhere | Posts a Film Club nomination form with a button (see below) |
 
 ---
 
@@ -161,3 +163,27 @@ message content to bots that are mentioned even without the Message Content Inte
 4. Participants use `/f Film Title (Year)` to submit their recommendation
 5. If someone goes MIA after 24 hours, mod runs `/fr-reroll`
 6. Mod runs `/dump-recs` to export the full list at the end
+
+---
+
+## Film Club Nominations
+
+A replacement for the Forms bot. In the channel where people should nominate, a mod runs:
+
+```
+/fc-form channel:#film-club-nominations title:Film Club Nominations question:Which film do you nominate?
+```
+
+`channel` can be a channel or a thread; `title` and `question` are optional. The bot posts a message
+with a **⚒️ Click to Fill out the Form ⚒️** button. Clicking it opens a popup where the member types
+a film. The bot then:
+
+1. Looks the film up on TMDB. If several films match, it shows the member a private picker (with a
+   "None of these, post as typed" option). If nothing matches, or no TMDB key is set, it posts what
+   they typed.
+2. Checks the nominations channel for the same film and rejects duplicates, linking the earlier
+   nomination.
+3. Posts the nomination there with a Letterboxd link and who nominated it.
+
+The form button keeps working after bot restarts, so the same form message can be reused every round.
+Deleting the old nominations before a new round also resets the duplicate check.

@@ -15,11 +15,13 @@ import aiohttp
 
 from config import CONFIG
 from lb_bot import search_films
+from views import FilmPickerView, picker_embed as _picker_embed
 from db import Database, Raffle
 from decorators import only_in_debug_channel, only_in_raffle_channel, typing_indicator, privileged
 
 from commands.userdata import Userdata
 from commands.usercontrol import Usercontrol
+from commands.filmclub import FilmClub
 
 db = Database(CONFIG["DATABASE_URL"])
 logger = logging.getLogger('raffle_bot')
@@ -35,6 +37,7 @@ class MyClient(commands.Bot):
     async def setup_hook(self):
         await self.add_cog(Userdata(db))
         await self.add_cog(Usercontrol(db))
+        await self.add_cog(FilmClub(self))
         await seed_master_from_csv()
         await self.sync_app_commands()
 
@@ -750,52 +753,6 @@ async def warn_mia(ctx):
         await ctx.send(message)
 
 
-class FilmPickerView(discord.ui.View):
-    """Buttons letting the invoking user pick which search result they meant."""
-
-    def __init__(self, author, films, on_pick, timeout=60):
-        super().__init__(timeout=timeout)
-        self.author = author
-        self.on_pick = on_pick
-        self.message = None
-        for i, film in enumerate(films):
-            self.add_item(self._make_pick_button(i, film))
-        cancel = discord.ui.Button(label='Cancel', style=discord.ButtonStyle.secondary)
-        cancel.callback = self._cancel
-        self.add_item(cancel)
-
-    def _make_pick_button(self, i, film):
-        button = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.primary)
-
-        async def callback(interaction):
-            self.stop()
-            await self.on_pick(interaction, film)
-
-        button.callback = callback
-        return button
-
-    async def _cancel(self, interaction):
-        self.stop()
-        await interaction.response.edit_message(
-            content='Cancelled — no recommendation saved.', embed=None, view=None)
-
-    async def interaction_check(self, interaction):
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message(
-                "These aren't your search results to pick from.", ephemeral=True)
-            return False
-        return True
-
-    async def on_timeout(self):
-        if self.message:
-            try:
-                await self.message.edit(
-                    content='Selection timed out — run `/f` again to submit your recommendation.',
-                    embed=None, view=None)
-            except discord.HTTPException:
-                pass
-
-
 @bot.hybrid_command(name='f', aliases=['film', 'kino', 'F'], description="Submit your film recommendation to your raffle partner")
 @only_in_raffle_channel()
 @app_commands.describe(movie_query='Film title, optionally followed by the year')
@@ -866,14 +823,6 @@ async def recc_intercept(ctx, *, movie_query: str):
 
     view = FilmPickerView(ctx.author, films, pick)
     view.message = await ctx.send(embed=_picker_embed(films), view=view)
-
-
-def _picker_embed(films):
-    return discord.Embed(
-        title='Which film do you mean?',
-        description='\n'.join(
-            f'**{i + 1}.** [{film.display}]({film.lb_url})' for i, film in enumerate(films)),
-    )
 
 
 @bot.hybrid_command(name='test-picker', description="Test the film picker end-to-end")
