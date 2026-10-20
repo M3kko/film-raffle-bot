@@ -7,8 +7,12 @@ check against what is already there.
 
 The button stores the destination channel ID in its custom_id, so old form messages keep working
 after the bot restarts without any database table.
+
+Nominations are rejected if the film has already won (the FilmClubWinner table, which mods manage
+with /fc-winner-add and /fc-winner-remove) or has too many watches on Letterboxd.
 """
 import asyncio
+import io
 import logging
 import re
 import time
@@ -20,7 +24,7 @@ from discord.ext import commands
 
 from config import CONFIG
 from decorators import privileged
-from lb_bot import get_lb_film, get_list_films, search_films
+from lb_bot import LB_BASE_URL, get_lb_film, get_lb_film_from_link, get_list_films, search_films
 from views import FilmPickerView, picker_embed
 
 logger = logging.getLogger('raffle_bot.filmclub')
@@ -33,12 +37,12 @@ HISTORY_LIMIT = 1000
 
 # Nomination rules, set in config.py (CONFIG["FILM_CLUB"])
 FC_CONFIG = CONFIG.get('FILM_CLUB', {})
-# Past Film Club winners can't be nominated again
+# Letterboxd list the winners table is first filled from (and re-synced from with /fc-winners-import)
 WINNERS_LIST_URL = FC_CONFIG.get('winners-list', 'https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/')
 # Films watched by this many Letterboxd members or more can't be nominated
 MAX_WATCHES = FC_CONFIG.get('max-watches', 1_000_000)
-# How often to re-read the winners list
-WINNERS_REFRESH_SECONDS = 60 * 60
+# How long a Letterboxd watch count is reused before looking it up again
+LB_CACHE_SECONDS = 6 * 60 * 60
 
 
 class NominationModal(discord.ui.Modal):
@@ -70,12 +74,22 @@ def _matches_winner(typed, winner_name):
     return typed in {winner_name, title, f'{title} {year}'}
 
 
+def _is_lb_link(text):
+    return 'letterboxd.com/' in text or 'boxd.it/' in text
+
+
 class FilmClub(commands.Cog):
-    def __init__(self, bot):
+    def __init__(self, bot, db):
         self.bot = bot
-        self._winners = {}  # Letterboxd slug -> "Title (Year)"
-        self._winners_fetched_at = None
-        self._winners_lock = asyncio.Lock()
+        self.db = db
+        # Letterboxd slug -> "Title (Year)", kept in memory so nominations don't wait on the
+        # database. None until loaded.
+        self._winners = None
+        # TMDB id -> (started_at, task that looks the film up on Letterboxd)
+        self._lb_lookups = {}
+
+    async def cog_load(self):
+        await self._load_winners()
 
     @commands.hybrid_command(name='fc-form', description='Post a Film Club nomination form with a button')
     @app_commands.describe(
@@ -135,6 +149,10 @@ class FilmClub(commands.Cog):
             except Exception:
                 logger.exception(f"film club: error searching for '{answer}'")
 
+        # Start the Letterboxd lookups now, so they're usually done by the time someone picks
+        for film in films:
+            self._lookup_lb(film.tmdb_id)
+
         # Nothing found on TMDB (or no key configured): post what they typed and let the mods judge
         if not films:
             msg = await self.post_nomination(target, interaction.user, form_title, answer, None)
@@ -172,7 +190,9 @@ class FilmClub(commands.Cog):
 
     async def post_nomination(self, target, user, form_title, title, film):
         """Post the nomination to the target channel. Returns a status message for the nominator."""
+        started = time.monotonic()
         rejection, warning = await self._check_eligibility(title, film)
+        logger.info(f'film club: checked "{title}" in {time.monotonic() - started:.2f}s')
         if rejection is not None:
             logger.info(f'film club: rejected {user.id} nominating "{title}": {rejection}')
             return rejection
@@ -204,12 +224,7 @@ class FilmClub(commands.Cog):
         being blocked, so a Letterboxd outage doesn't shut nominations down.
         """
         winners = await self._get_winners()
-        lb_film = None
-        if film is not None:
-            try:
-                lb_film = await get_lb_film(film.tmdb_id)
-            except Exception:
-                logger.exception(f'film club: error looking up TMDB film {film.tmdb_id} on Letterboxd')
+        lb_film = await self._lookup_lb(film.tmdb_id) if film is not None else None
 
         if lb_film is not None:
             if winners and lb_film.slug in winners:
@@ -233,22 +248,165 @@ class FilmClub(commands.Cog):
         return None, f"Couldn't check {' or '.join(unchecked)} on Letterboxd"
 
     async def _get_winners(self):
-        """The winners list as {slug: name}, re-read hourly. None if it has never loaded."""
-        async with self._winners_lock:
-            stale = (self._winners_fetched_at is None
-                     or time.monotonic() - self._winners_fetched_at > WINNERS_REFRESH_SECONDS)
-            if stale:
-                try:
-                    winners = await get_list_films(WINNERS_LIST_URL)
-                    if winners:
-                        self._winners = winners
-                        self._winners_fetched_at = time.monotonic()
-                        logger.info(f'film club: loaded {len(winners)} past winners')
-                    else:
-                        logger.warning('film club: winners list came back empty, keeping the old copy')
-                except Exception:
-                    logger.exception('film club: could not read the winners list, keeping the old copy')
-            return self._winners if self._winners_fetched_at is not None else None
+        """Past winners as {slug: name}, or None if they couldn't be loaded."""
+        if self._winners is None:
+            await self._load_winners()
+        return self._winners
+
+    async def _load_winners(self):
+        try:
+            rows = await self.db.get_fc_winners()
+            if not rows:
+                # First run: fill the table from the Letterboxd list
+                films = await get_list_films(WINNERS_LIST_URL)
+                added = await self.db.add_fc_winners(films)
+                logger.info(f'film club: imported {added} past winners from {WINNERS_LIST_URL}')
+                rows = await self.db.get_fc_winners()
+            self._winners = {row.slug: row.name for row in rows}
+            logger.info(f'film club: loaded {len(self._winners)} past winners')
+        except Exception:
+            logger.exception('film club: could not load the past winners')
+
+    def _lookup_lb(self, tmdb_id):
+        """
+        Look the film up on Letterboxd in the background, reusing a recent lookup. Returns a task
+        whose result is a LetterboxdFilm, or None if Letterboxd couldn't be read.
+        """
+        now = time.monotonic()
+        for key, (started, task) in list(self._lb_lookups.items()):
+            if now - started > LB_CACHE_SECONDS:
+                del self._lb_lookups[key]
+        cached = self._lb_lookups.get(tmdb_id)
+        # Reuse it unless it already finished and failed
+        if cached is not None and not (cached[1].done() and (cached[1].cancelled() or cached[1].result() is None)):
+            return cached[1]
+        task = asyncio.create_task(self._fetch_lb(tmdb_id))
+        self._lb_lookups[tmdb_id] = (now, task)
+        return task
+
+    async def _fetch_lb(self, tmdb_id):
+        try:
+            return await get_lb_film(tmdb_id)
+        except Exception:
+            logger.exception(f'film club: error looking up TMDB film {tmdb_id} on Letterboxd')
+            return None
+
+    # Mod commands for the winners list
+
+    @commands.hybrid_command(name='fc-winner-add', description='Add a film to the Film Club winners list')
+    @app_commands.describe(film='Start typing a title and pick it, or paste a Letterboxd link')
+    @privileged()
+    async def winner_add(self, ctx, *, film: str):
+        """Add a past winner so it can't be nominated again."""
+        await ctx.defer(ephemeral=True)
+        winners = await self._get_winners()
+        if winners is None:
+            await ctx.send("I couldn't load the winners list from the database. Check the logs.", ephemeral=True)
+            return
+
+        link = film.strip()
+        if not _is_lb_link(link):
+            # Typed a title without picking a suggestion: take the best TMDB match
+            results = []
+            if CONFIG.get('TMDB_API_KEY'):
+                results = await search_films(link, CONFIG['TMDB_API_KEY'], limit=1)
+            if not results:
+                await ctx.send(f"I couldn't find **{link}**. Try picking from the suggestions, "
+                               "or paste the film's Letterboxd link.", ephemeral=True)
+                return
+            link = f'{LB_BASE_URL}/tmdb/{results[0].tmdb_id}/'
+
+        resolved = await get_lb_film_from_link(link)
+        if resolved is None:
+            await ctx.send(f"I couldn't find that film on Letterboxd ({link}).", ephemeral=True)
+            return
+        slug, name = resolved
+        if slug in winners:
+            await ctx.send(f'**{winners[slug]}** is already on the winners list.', ephemeral=True)
+            return
+        await self.db.add_fc_winners({slug: name}, added_by=str(ctx.author.id))
+        winners[slug] = name
+        logger.info(f'film club: {ctx.author.id} added winner {slug}')
+        await ctx.send(f'Added **{name}** to the winners list. It can no longer be nominated. '
+                       f'<{LB_BASE_URL}/film/{slug}/>', ephemeral=True)
+
+    @winner_add.autocomplete('film')
+    async def winner_add_autocomplete(self, interaction: discord.Interaction, current: str):
+        current = current.strip()
+        if len(current) < 2 or _is_lb_link(current) or not CONFIG.get('TMDB_API_KEY'):
+            return []
+        try:
+            # Discord drops autocomplete answers after 3 seconds
+            films = await asyncio.wait_for(search_films(current, CONFIG['TMDB_API_KEY'], limit=10), 2.5)
+        except Exception:
+            return []
+        return [app_commands.Choice(name=film.display[:100], value=f'{LB_BASE_URL}/tmdb/{film.tmdb_id}/')
+                for film in films]
+
+    @commands.hybrid_command(name='fc-winner-remove', description='Remove a film from the Film Club winners list')
+    @app_commands.describe(film='The film to remove')
+    @privileged()
+    async def winner_remove(self, ctx, *, film: str):
+        await ctx.defer(ephemeral=True)
+        winners = await self._get_winners() or {}
+        film = film.strip()
+        slug = film if film in winners else None
+        if slug is None:
+            # Typed a name or pasted a link instead of picking a suggestion
+            m = re.search(r'/film/([^/?#]+)', film)
+            if m and m.group(1) in winners:
+                slug = m.group(1)
+            else:
+                slug = next((s for s, name in winners.items() if _matches_winner(film, name)), None)
+        if slug is None:
+            await ctx.send(f"**{film}** isn't on the winners list.", ephemeral=True)
+            return
+        name = winners.pop(slug)
+        await self.db.remove_fc_winner(slug)
+        logger.info(f'film club: {ctx.author.id} removed winner {slug}')
+        await ctx.send(f'Removed **{name}** from the winners list. It can be nominated again.', ephemeral=True)
+
+    @winner_remove.autocomplete('film')
+    async def winner_remove_autocomplete(self, interaction: discord.Interaction, current: str):
+        current = current.strip().lower()
+        matches = [(slug, name) for slug, name in (self._winners or {}).items() if current in name.lower()]
+        matches.sort(key=lambda item: item[1].lower())
+        return [app_commands.Choice(name=name[:100], value=slug) for slug, name in matches[:25]]
+
+    @commands.hybrid_command(name='fc-winners', description='Show the Film Club winners list')
+    @privileged()
+    async def winners_list(self, ctx):
+        winners = await self._get_winners()
+        if winners is None:
+            await ctx.send("I couldn't load the winners list from the database. Check the logs.", ephemeral=True)
+            return
+        names = sorted(winners.values(), key=str.lower)
+        text = '\n'.join(names)
+        await ctx.send(f'{len(names)} past winners (they can\'t be nominated):', ephemeral=True,
+                       file=discord.File(io.BytesIO(text.encode()), filename='film-club-winners.txt'))
+
+    @commands.hybrid_command(name='fc-winners-import',
+                             description='Add any films on the Letterboxd winners list that are missing here')
+    @privileged()
+    async def winners_import(self, ctx):
+        await ctx.defer(ephemeral=True)
+        winners = await self._get_winners()
+        if winners is None:
+            await ctx.send("I couldn't load the winners list from the database. Check the logs.", ephemeral=True)
+            return
+        try:
+            films = await get_list_films(WINNERS_LIST_URL)
+        except Exception:
+            logger.exception('film club: could not read the winners list for import')
+            await ctx.send(f"I couldn't read the Letterboxd list ({WINNERS_LIST_URL}).", ephemeral=True)
+            return
+        missing = {slug: name for slug, name in films.items() if slug not in winners}
+        if missing:
+            await self.db.add_fc_winners(missing)
+            winners.update(missing)
+        names = ', '.join(sorted(missing.values())) if len(missing) <= 20 else f'{len(missing)} films'
+        await ctx.send(f'Added {len(missing)} new winner(s) from <{WINNERS_LIST_URL}>'
+                       + (f': {names}' if missing else '. Everything was already here.'), ephemeral=True)
 
     async def _find_duplicate(self, target, title, film):
         """Return an earlier nomination message for the same film, or None."""

@@ -26,8 +26,8 @@ CONFIG["DATABASE"] = {
     "db-name": "",
 }
 
-# Film Club nomination rules. Past winners on this Letterboxd list, and films watched by at least
-# max-watches Letterboxd members, can't be nominated.
+# Film Club nomination rules. Past winners (kept in the database, first filled from this Letterboxd
+# list) and films watched by at least max-watches Letterboxd members can't be nominated.
 CONFIG["FILM_CLUB"] = {
     "winners-list": "https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/",
     "max-watches": 1_000_000,

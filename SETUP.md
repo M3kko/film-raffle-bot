@@ -152,6 +152,10 @@ message content to bots that are mentioned even without the Message Content Inte
 | `/showinfo [@user]` | Anyone | Anywhere | Shows linked Letterboxd username and notes (yours by default, or the mentioned user's) |
 | `/f film title` | Participants | Raffle channel | Submit your film recommendation to your partner |
 | `/fc-form channel [title] [question]` | Mods | Anywhere | Posts a Film Club nomination form with a button (see below) |
+| `/fc-winner-add film` | Mods | Anywhere | Adds a past winner so it can't be nominated (pick from suggestions or paste a Letterboxd link) |
+| `/fc-winner-remove film` | Mods | Anywhere | Removes a film from the winners list |
+| `/fc-winners` | Mods | Anywhere | Sends the winners list as a text file |
+| `/fc-winners-import` | Mods | Anywhere | Adds any films on the Letterboxd winners list that the bot doesn't have yet |
 
 ---
 
@@ -182,9 +186,12 @@ a film. The bot then:
    "None of these, post as typed" option). If nothing matches, or no TMDB key is set, it posts what
    they typed.
 2. Rejects films that break the rules, telling the member why:
-   - **Past winners**: anything on the [Film Club winners list](https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/).
-     The bot re-reads the list every hour, so new winners are picked up automatically.
-   - **Too popular**: films watched by 1,000,000 or more Letterboxd members.
+   - **Past winners**: anything in the bot's winners list. On first start the bot fills it from the
+     [Film Club winners list](https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/) on
+     Letterboxd. After that it lives in the database: mods add new winners with `/fc-winner-add`, or
+     add them to the Letterboxd list and run `/fc-winners-import`.
+   - **Too popular**: films watched by 1,000,000 or more Letterboxd members. The bot starts looking
+     these up while the member is still choosing from the picker, and reuses a count for 6 hours.
 
    Films posted "as typed" can only be checked against the winners list by title, since there's no
    Letterboxd page to read. If Letterboxd can't be reached, the nomination still goes through with a
@@ -193,7 +200,7 @@ a film. The bot then:
    nomination.
 4. Posts the nomination there with a Letterboxd link and who nominated it.
 
-The list and the watch limit can be changed with the `FC_WINNERS_LIST` and `FC_MAX_WATCHES`
+The Letterboxd list used for importing and the watch limit can be changed with the `FC_WINNERS_LIST` and `FC_MAX_WATCHES`
 environment variables. Letterboxd hides watch counts behind a Cloudflare bot check, so the bot uses
 `curl_cffi` (which makes its requests look like Chrome) for all Letterboxd lookups.
 

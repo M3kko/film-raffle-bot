@@ -62,8 +62,8 @@ CONFIG["DATABASE"] = {
 
 CONFIG["TMDB_API_KEY"] = os.getenv("TMDB_API_KEY", "")
 
-# Film Club nomination rules. Past winners on this Letterboxd list, and films watched by at least
-# max-watches Letterboxd members, can't be nominated.
+# Film Club nomination rules. Past winners (kept in the database, first filled from this Letterboxd
+# list) and films watched by at least max-watches Letterboxd members can't be nominated.
 CONFIG["FILM_CLUB"] = {
     "winners-list": os.getenv("FC_WINNERS_LIST", "https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/"),
     "max-watches": int(os.getenv("FC_MAX_WATCHES", 1_000_000)),

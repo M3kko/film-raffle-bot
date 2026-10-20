@@ -220,22 +220,37 @@ def _lb_session():
     return CurlAsyncSession(impersonate=LB_IMPERSONATE, timeout=LB_TIMEOUT)
 
 
+def _film_slug(url):
+    m = re.search(r'/film/([^/?#]+)', url or '')
+    return m.group(1) if m else None
+
+
+async def _slug_for_tmdb(session, tmdb_id):
+    # /tmdb/<id>/ redirects to the film's page. The Location header gives the slug without
+    # downloading the page, and this request also sets the cookie the stats page requires
+    # (without it the stats page returns 403).
+    resp = await session.get(f'{LB_BASE_URL}/tmdb/{tmdb_id}/', allow_redirects=False)
+    if resp.status_code in (301, 302, 303, 307, 308):
+        slug = _film_slug(resp.headers.get('location'))
+    elif resp.status_code == 200:
+        slug = _film_slug(resp.url)
+    else:
+        logger.warning(f'Letterboxd returned {resp.status_code} for TMDB film {tmdb_id}')
+        return None
+    if not slug:
+        logger.warning(f'Letterboxd: no film page for TMDB film {tmdb_id}')
+    return slug
+
+
 async def get_lb_film(tmdb_id):
     """
     Look a TMDB film up on Letterboxd and read how many members have watched it.
     Returns a LetterboxdFilm, or None if Letterboxd couldn't be read.
     """
     async with _lb_session() as session:
-        # /tmdb/<id>/ redirects to the film's page, which gives us its slug
-        resp = await session.get(f'{LB_BASE_URL}/tmdb/{tmdb_id}/')
-        if resp.status_code != 200:
-            logger.warning(f'Letterboxd returned {resp.status_code} for TMDB film {tmdb_id}')
+        slug = await _slug_for_tmdb(session, tmdb_id)
+        if not slug:
             return None
-        m = re.search(r'/film/([^/]+)/', resp.url)
-        if not m:
-            logger.warning(f'Letterboxd: no film page for TMDB film {tmdb_id} ({resp.url})')
-            return None
-        slug = m.group(1)
 
         resp = await session.get(f'{LB_BASE_URL}/csi/film/{slug}/stats/')
         if resp.status_code != 200:
@@ -248,6 +263,24 @@ async def get_lb_film(tmdb_id):
         m = re.search(r'Watched by ([\d,]+)', resp.text)
         watches = int(m.group(1).replace(',', '')) if m else 0
     return LetterboxdFilm(slug=slug, watches=watches)
+
+
+async def get_lb_film_from_link(link):
+    """
+    Resolve a Letterboxd film link (letterboxd.com/film/... or a boxd.it short link) to
+    (slug, "Title (Year)"). Returns None if it isn't a film page.
+    """
+    if not link.startswith('http'):
+        link = 'https://' + link
+    async with _lb_session() as session:
+        resp = await session.get(link)
+        if resp.status_code != 200:
+            return None
+        slug = _film_slug(resp.url)
+        m = re.search(r'<meta property="og:title" content="([^"]+)"', resp.text)
+    if not slug or not m:
+        return None
+    return slug, html.unescape(m.group(1))
 
 
 async def get_list_films(list_url, max_pages=50):

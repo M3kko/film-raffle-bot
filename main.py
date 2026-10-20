@@ -37,7 +37,7 @@ class MyClient(commands.Bot):
     async def setup_hook(self):
         await self.add_cog(Userdata(db))
         await self.add_cog(Usercontrol(db))
-        await self.add_cog(FilmClub(self))
+        await self.add_cog(FilmClub(self, db))
         await seed_master_from_csv()
         await self.sync_app_commands()
 
@@ -937,6 +937,10 @@ if __name__ == '__main__':
     root = logging.getLogger('raffle_bot')
     root.setLevel(os.environ.get("LOGLEVEL", "INFO"))
     root.addHandler(handler)
+    # discord.py's own warnings and errors (rate limits, exceptions in buttons) were going nowhere
+    discord_log = logging.getLogger('discord')
+    discord_log.setLevel("WARNING")
+    discord_log.addHandler(handler)
     sqla = logging.getLogger('sqlalchemy.engine.Engine')
     sqla.setLevel("WARNING")
     sqla.addHandler(handler)

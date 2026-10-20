@@ -60,6 +60,15 @@ class NaughtyList(Base):
     reason = Column(Text, nullable=True)
 
 
+class FilmClubWinner(Base):
+    """Past Film Club winners, which can't be nominated again."""
+    __tablename__ = 'FilmClubWinner'
+
+    slug = Column(Text, primary_key=True)  # Letterboxd film slug, e.g. "speed-racer"
+    name = Column(Text, nullable=False)  # "Speed Racer (2008)"
+    added_by = Column(Text, nullable=True)  # Discord user ID of the mod, or None if imported
+
+
 class Database:
     Session = None
     Engine = None
@@ -329,3 +338,25 @@ class Database:
             await session.execute(delete(Raffle).filter_by(guild_id=guild_id))
 
             await session.commit()
+
+    async def get_fc_winners(self):
+        async with self.Session() as session:
+            result = await session.execute(select(FilmClubWinner).order_by(FilmClubWinner.name))
+            return result.scalars().all()
+
+    async def add_fc_winners(self, winners, added_by=None):
+        """Add {slug: name} winners, skipping any already stored. Returns how many were new."""
+        async with self.Session() as session:
+            existing = set((await session.execute(select(FilmClubWinner.slug))).scalars().all())
+            new = [FilmClubWinner(slug=slug, name=name, added_by=added_by)
+                   for slug, name in winners.items() if slug not in existing]
+            session.add_all(new)
+            await session.commit()
+            return len(new)
+
+    async def remove_fc_winner(self, slug):
+        """Remove a winner. Returns True if it was there."""
+        async with self.Session() as session:
+            result = await session.execute(delete(FilmClubWinner).filter_by(slug=slug))
+            await session.commit()
+            return result.rowcount > 0
