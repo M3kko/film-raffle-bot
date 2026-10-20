@@ -181,9 +181,21 @@ a film. The bot then:
 1. Looks the film up on TMDB. If several films match, it shows the member a private picker (with a
    "None of these, post as typed" option). If nothing matches, or no TMDB key is set, it posts what
    they typed.
-2. Checks the nominations channel for the same film and rejects duplicates, linking the earlier
+2. Rejects films that break the rules, telling the member why:
+   - **Past winners**: anything on the [Film Club winners list](https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/).
+     The bot re-reads the list every hour, so new winners are picked up automatically.
+   - **Too popular**: films watched by 1,000,000 or more Letterboxd members.
+
+   Films posted "as typed" can only be checked against the winners list by title, since there's no
+   Letterboxd page to read. If Letterboxd can't be reached, the nomination still goes through with a
+   ⚠️ note in its footer so mods know to check it by hand.
+3. Checks the nominations channel for the same film and rejects duplicates, linking the earlier
    nomination.
-3. Posts the nomination there with a Letterboxd link and who nominated it.
+4. Posts the nomination there with a Letterboxd link and who nominated it.
+
+The list and the watch limit can be changed with the `FC_WINNERS_LIST` and `FC_MAX_WATCHES`
+environment variables. Letterboxd hides watch counts behind a Cloudflare bot check, so the bot uses
+`curl_cffi` (which makes its requests look like Chrome) for all Letterboxd lookups.
 
 The form button keeps working after bot restarts, so the same form message can be reused every round.
 Deleting the old nominations before a new round also resets the duplicate check.

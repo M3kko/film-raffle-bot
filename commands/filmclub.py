@@ -8,7 +8,10 @@ check against what is already there.
 The button stores the destination channel ID in its custom_id, so old form messages keep working
 after the bot restarts without any database table.
 """
+import asyncio
 import logging
+import re
+import time
 from typing import Union
 
 import discord
@@ -17,7 +20,7 @@ from discord.ext import commands
 
 from config import CONFIG
 from decorators import privileged
-from lb_bot import search_films
+from lb_bot import get_lb_film, get_list_films, search_films
 from views import FilmPickerView, picker_embed
 
 logger = logging.getLogger('raffle_bot.filmclub')
@@ -27,6 +30,15 @@ BUTTON_LABEL = 'Click to Fill out the Form'
 BUTTON_EMOJI = '⚒️'
 # How far back to look in the nominations thread when checking for duplicates
 HISTORY_LIMIT = 1000
+
+# Nomination rules, set in config.py (CONFIG["FILM_CLUB"])
+FC_CONFIG = CONFIG.get('FILM_CLUB', {})
+# Past Film Club winners can't be nominated again
+WINNERS_LIST_URL = FC_CONFIG.get('winners-list', 'https://letterboxd.com/lbreddit/list/r-letterboxd-film-club/')
+# Films watched by this many Letterboxd members or more can't be nominated
+MAX_WATCHES = FC_CONFIG.get('max-watches', 1_000_000)
+# How often to re-read the winners list
+WINNERS_REFRESH_SECONDS = 60 * 60
 
 
 class NominationModal(discord.ui.Modal):
@@ -47,9 +59,23 @@ class NominationModal(discord.ui.Modal):
         await self.cog.handle_submission(interaction, self.form_title, self.target_id, self.answer.value)
 
 
+def _matches_winner(typed, winner_name):
+    """Whether a typed title names this winner ("Title (Year)"), with or without the year."""
+    typed = typed.strip().lower()
+    winner_name = winner_name.strip().lower()
+    m = re.fullmatch(r'(.+?)\s*\((\d{4})\)', winner_name)
+    if not m:
+        return typed == winner_name
+    title, year = m.groups()
+    return typed in {winner_name, title, f'{title} {year}'}
+
+
 class FilmClub(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._winners = {}  # Letterboxd slug -> "Title (Year)"
+        self._winners_fetched_at = None
+        self._winners_lock = asyncio.Lock()
 
     @commands.hybrid_command(name='fc-form', description='Post a Film Club nomination form with a button')
     @app_commands.describe(
@@ -146,6 +172,11 @@ class FilmClub(commands.Cog):
 
     async def post_nomination(self, target, user, form_title, title, film):
         """Post the nomination to the target channel. Returns a status message for the nominator."""
+        rejection, warning = await self._check_eligibility(title, film)
+        if rejection is not None:
+            logger.info(f'film club: rejected {user.id} nominating "{title}": {rejection}')
+            return rejection
+
         duplicate = await self._find_duplicate(target, title, film)
         if duplicate is not None:
             return f'**{title}** has already been nominated: {duplicate.jump_url}'
@@ -156,7 +187,7 @@ class FilmClub(commands.Cog):
             embed.url = film.lb_url
         embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
         embed.description = f'Nominated by {user.mention}'
-        embed.set_footer(text=form_title)
+        embed.set_footer(text=f'{form_title} · ⚠️ {warning}' if warning else form_title)
         try:
             message = await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
@@ -164,6 +195,60 @@ class FilmClub(commands.Cog):
             return "I couldn't post your nomination (I may be missing permissions in that thread). Let a mod know."
         logger.info(f'film club: {user.id} nominated "{title}" in {target.id}')
         return f'Nominated **{title}**! {message.jump_url}'
+
+    async def _check_eligibility(self, title, film):
+        """
+        Check the nomination rules. Returns (rejection, warning): rejection is a message for the
+        nominator if the film isn't allowed; warning is a note for mods when a check couldn't run.
+        If Letterboxd can't be reached the nomination goes through with the warning rather than
+        being blocked, so a Letterboxd outage doesn't shut nominations down.
+        """
+        winners = await self._get_winners()
+        lb_film = None
+        if film is not None:
+            try:
+                lb_film = await get_lb_film(film.tmdb_id)
+            except Exception:
+                logger.exception(f'film club: error looking up TMDB film {film.tmdb_id} on Letterboxd')
+
+        if lb_film is not None:
+            if winners and lb_film.slug in winners:
+                return f'**{winners[lb_film.slug]}** has already won Film Club, so it can\'t be nominated again.', None
+            if lb_film.watches >= MAX_WATCHES:
+                return (f'**{title}** has been watched by {lb_film.watches:,} people on Letterboxd. '
+                        f'Nominations have to be under {MAX_WATCHES:,} watches.'), None
+        elif winners:
+            # Typed in by hand, or Letterboxd lookup failed: match the title against the winners instead
+            for name in winners.values():
+                if _matches_winner(title, name):
+                    return f'**{name}** has already won Film Club, so it can\'t be nominated again.', None
+
+        unchecked = []
+        if lb_film is None:
+            unchecked.append('watch count')
+        if winners is None:
+            unchecked.append('winners list')
+        if not unchecked:
+            return None, None
+        return None, f"Couldn't check {' or '.join(unchecked)} on Letterboxd"
+
+    async def _get_winners(self):
+        """The winners list as {slug: name}, re-read hourly. None if it has never loaded."""
+        async with self._winners_lock:
+            stale = (self._winners_fetched_at is None
+                     or time.monotonic() - self._winners_fetched_at > WINNERS_REFRESH_SECONDS)
+            if stale:
+                try:
+                    winners = await get_list_films(WINNERS_LIST_URL)
+                    if winners:
+                        self._winners = winners
+                        self._winners_fetched_at = time.monotonic()
+                        logger.info(f'film club: loaded {len(winners)} past winners')
+                    else:
+                        logger.warning('film club: winners list came back empty, keeping the old copy')
+                except Exception:
+                    logger.exception('film club: could not read the winners list, keeping the old copy')
+            return self._winners if self._winners_fetched_at is not None else None
 
     async def _find_duplicate(self, target, title, film):
         """Return an earlier nomination message for the same film, or None."""

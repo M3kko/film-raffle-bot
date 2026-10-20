@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import re
 from re import fullmatch
@@ -6,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 import aiohttp
+from curl_cffi.requests import AsyncSession as CurlAsyncSession
 
 from urllib.parse import urljoin, quote_plus
 
@@ -200,6 +202,75 @@ async def get_movie_title(query, tmdb_api_key=None):
             film_year = release_date[:4] if release_date else ''
             logger.info(f"TMDB: found '{title}' ({film_year}) for query '{query}'")
             return prettyprint_movie(title, film_year), ''
+
+
+# Letterboxd puts its stats pages behind Cloudflare, which rejects plain HTTP clients (aiohttp, curl)
+# by their connection fingerprint. curl_cffi makes the request look like it came from Chrome.
+LB_IMPERSONATE = 'chrome'
+LB_TIMEOUT = 15
+
+
+@dataclass
+class LetterboxdFilm:
+    slug: str
+    watches: int
+
+
+def _lb_session():
+    return CurlAsyncSession(impersonate=LB_IMPERSONATE, timeout=LB_TIMEOUT)
+
+
+async def get_lb_film(tmdb_id):
+    """
+    Look a TMDB film up on Letterboxd and read how many members have watched it.
+    Returns a LetterboxdFilm, or None if Letterboxd couldn't be read.
+    """
+    async with _lb_session() as session:
+        # /tmdb/<id>/ redirects to the film's page, which gives us its slug
+        resp = await session.get(f'{LB_BASE_URL}/tmdb/{tmdb_id}/')
+        if resp.status_code != 200:
+            logger.warning(f'Letterboxd returned {resp.status_code} for TMDB film {tmdb_id}')
+            return None
+        m = re.search(r'/film/([^/]+)/', resp.url)
+        if not m:
+            logger.warning(f'Letterboxd: no film page for TMDB film {tmdb_id} ({resp.url})')
+            return None
+        slug = m.group(1)
+
+        resp = await session.get(f'{LB_BASE_URL}/csi/film/{slug}/stats/')
+        if resp.status_code != 200:
+            logger.warning(f'Letterboxd returned {resp.status_code} for the stats of {slug}')
+            return None
+        if 'production-statistic-list' not in resp.text:
+            logger.warning(f'Letterboxd: unexpected stats page for {slug}')
+            return None
+        # The stat is left out entirely when nobody has watched the film
+        m = re.search(r'Watched by ([\d,]+)', resp.text)
+        watches = int(m.group(1).replace(',', '')) if m else 0
+    return LetterboxdFilm(slug=slug, watches=watches)
+
+
+async def get_list_films(list_url, max_pages=50):
+    """
+    Read every film on a public Letterboxd list. Returns {slug: "Title (Year)"}.
+    Raises on an HTTP error so callers can keep their previous copy.
+    """
+    list_url = list_url.rstrip('/') + '/'
+    films = {}
+    async with _lb_session() as session:
+        for page in range(1, max_pages + 1):
+            url = list_url if page == 1 else f'{list_url}page/{page}/'
+            resp = await session.get(url)
+            resp.raise_for_status()
+            if page == 1:
+                # Follow short links (boxd.it) so later pages are built from the real list URL
+                list_url = resp.url.split('?')[0].rstrip('/') + '/'
+            for name, slug in re.findall(
+                    r'data-item-name="([^"]*)"[^>]*?data-item-slug="([^"]+)"', resp.text):
+                films[slug] = html.unescape(name)
+            if 'class="next"' not in resp.text:
+                break
+    return films
 
 
 @dataclass
